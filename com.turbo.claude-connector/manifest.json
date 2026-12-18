@@ -1,0 +1,65 @@
+{
+  "id": "com.turbo.claude-connector",
+  "name": "Claude Connector",
+  "version": "0.3.0",
+  "icon": "hugeicons:key-01",
+  "entrypoint": "gui/index.html",
+  "app_support_dir": "com.turbo.claude-connector",
+  "events": {
+    "key_added": {
+      "schema": {
+        "label": "string",
+        "key": "string"
+      },
+      "handler": "scripts/run.sh"
+    },
+    "key_deleted": {
+      "schema": {
+        "key_id": "string"
+      },
+      "handler": "scripts/run.sh"
+    },
+    "key_tested": {
+      "schema": {
+        "key_id": "string"
+      },
+      "handler": "scripts/run.sh"
+    },
+    "assignment_set": {
+      "schema": {
+        "key_id": "string",
+        "trick_id": "string"
+      },
+      "handler": "scripts/run.sh"
+    },
+    "messages": {
+      "schema": {
+        "trick_id": "string",
+        "model": "string"
+      },
+      "handler": "scripts/run.sh"
+    }
+  },
+  "queries": {
+    "overview": {
+      "params": {},
+      "handler": "scripts/run.sh",
+      "returns": "object"
+    },
+    "list_keys": {
+      "params": {},
+      "handler": "scripts/run.sh",
+      "returns": "object"
+    },
+    "list_tricks": {
+      "params": {},
+      "handler": "scripts/run.sh",
+      "returns": "object"
+    },
+    "usage": {
+      "params": {},
+      "handler": "scripts/run.sh",
+      "returns": "object"
+    }
+  }
+}
