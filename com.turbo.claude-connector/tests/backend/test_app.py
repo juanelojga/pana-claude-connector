@@ -111,6 +111,39 @@ class ConnectorTest(unittest.TestCase):
         reply = self.call("assignment_set", key_id=key_id, trick_id="com.x", models=[], effort="x")
         self.assertEqual(reply["error"], "effort must be one of low, medium, high, max")
 
+    def test_a_test_keeps_a_grant_made_while_it_ran(self) -> None:
+        key_id = self.tested_key()
+
+        def models_reply(*_args: object, **_kwargs: object) -> tuple[int, dict[str, Any]]:
+            self.call("assignment_set", key_id=key_id, trick_id="com.x", models=["m"])
+            return 200, {"data": [{"id": "m", "display_name": "M"}], "has_more": False}
+
+        with mock.patch("app.api", side_effect=models_reply):
+            self.assertTrue(self.call("key_tested", key_id=key_id)["ok"])
+        (k,) = self.call("list_keys")["keys"]
+        self.assertEqual(k["assignments"], {"com.x": ["m"]})
+        self.assertEqual([m["id"] for m in k["models"]], ["m"])
+
+    def test_guests_cannot_manage_or_spend_keys(self) -> None:
+        key_id = self.tested_key()
+        self.env["TRICK_CALLER_ROLE"] = "guest"
+        refused = {"ok": False, "error": "Only the owner can manage Anthropic keys."}
+        self.assertEqual(self.call("key_added", label="x", key=GOOD_KEY), refused)
+        self.assertEqual(self.call("key_deleted", key_id=key_id), refused)
+        self.assertEqual(self.call("key_tested", key_id=key_id), refused)
+        self.assertEqual(
+            self.call("assignment_set", key_id=key_id, trick_id="com.x", models=["m"]), refused
+        )
+        reply = self.call(
+            "messages",
+            trick_id="playground",
+            key_id=key_id,
+            model="claude-haiku-4-5",
+            messages="hi",
+        )
+        self.assertEqual(reply, refused)
+        self.assertEqual(len(self.call("list_keys")["keys"]), 1)
+
     # Messages -----------------------------------------------------------------
 
     def test_granted_trick_calls_claude_with_its_default_effort(self) -> None:

@@ -47,8 +47,12 @@
       console.error('assignment_set failed', error);
       toast(error instanceof Error ? error.message : "Couldn't save that change. Try again");
     } finally {
-      busy[input.trick_id] = false;
-      await store.refresh();
+      // Stay busy until the refreshed grants are on screen: the next toggle builds on them.
+      try {
+        await store.refresh();
+      } finally {
+        busy[input.trick_id] = false;
+      }
     }
   }
 

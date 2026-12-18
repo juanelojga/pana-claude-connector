@@ -15,7 +15,7 @@ Keys are stored with mode 600 in the trick's data folder (never in .env) and are
 {"trick_id":"com.you.x","model":"claude-...","messages":[{"role":"user","content":"hi"}],"max_tokens":1024,"system":"optional","effort":"optional low|medium|high|max","use":"optional use id"}
 ```
 
-Returns `{"ok":true,"text":"...","effort":"high"|null,"response":{raw Anthropic response}}` or `{"ok":false,"error":"..."}`. Refused unless the user granted that trick (or `trick#use`) a key and allowed that model. Every call is logged per grant and model. `messages` may be a JSON array or a JSON string of one; a plain string becomes one user message. Large fields can come in the JSON file named by `CC_PAYLOAD_FILE`.
+Returns `{"ok":true,"text":"...","effort":"high"|null,"response":{raw Anthropic response}}` or `{"ok":false,"error":"..."}`. Refused unless the user granted that trick (or `trick#use`) a key and allowed that model. Every call is logged per grant and model. Guests of a shared copy can't add, test, delete or grant keys, or use the `playground` grant. `messages` may be a JSON array or a JSON string of one; a plain string becomes one user message. Large fields can come in the JSON file named by `CC_PAYLOAD_FILE`.
 
 Effort is sent to Anthropic as `output_config: {effort}`. If the caller omits it, the grant's default effort (set by the user in Access) applies; an explicit effort overrides it. It is silently left out for models that don't support it (Haiku, Sonnet before 4.6, Opus before 4.5) and for `max` on Opus 4.5. The reply's `effort` is what was applied. No extended thinking.
 

@@ -11,6 +11,7 @@ Try it: TRICK_APP_SUPPORT=/tmp/cc TRICK_PAYLOAD_LABEL='"Me"' TRICK_PAYLOAD_KEY='
     python3 backend/app.py key_added
 """
 
+import fcntl
 import json
 import os
 import re
@@ -19,6 +20,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Final
@@ -101,6 +104,28 @@ def save(data: Store) -> None:
         json.dump(data, f)
     tmp.chmod(0o600)
     tmp.replace(path)
+
+
+@contextmanager
+def store() -> Iterator[Store]:
+    """keys.json under an exclusive lock: load it, let the block change it, save it. Two handlers
+    at once would otherwise each save their own snapshot, and the later one would undo the other.
+    Nothing is saved if the block raises."""
+    trick.data_dir.chmod(0o700)
+    fd = os.open(trick.data_dir / "keys.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        data = load()
+        yield data
+        save(data)
+    finally:
+        os.close(fd)  # also releases the lock
+
+
+def owner_only() -> None:
+    """Keys and grants are the owner's: a guest of a shared copy may not change or spend them."""
+    if trick.env.get("TRICK_CALLER_ROLE") == "guest":
+        raise Fail("Only the owner can manage Anthropic keys.")
 
 
 def find(data: Store, key_id: object) -> Key | None:
@@ -239,37 +264,39 @@ def overview() -> Result:
 
 @trick.handler("key_added")
 def key_added() -> Result:
+    owner_only()
     label, key = text("label"), text("key")
     if not key:
         raise Fail("Key is required")
-    data = load()
-    k: Key = {
-        "id": uuid.uuid4().hex[:10],
-        "label": label or f"Key {len(data['keys']) + 1}",
-        "key": key,
-        "models": [],
-        "assignments": {},
-        "created_at": int(time.time()),
-    }
-    data["keys"].append(k)
-    save(data)
+    with store() as data:
+        k: Key = {
+            "id": uuid.uuid4().hex[:10],
+            "label": label or f"Key {len(data['keys']) + 1}",
+            "key": key,
+            "models": [],
+            "assignments": {},
+            "created_at": int(time.time()),
+        }
+        data["keys"].append(k)
     return {"key": public(k)}
 
 
 @trick.handler("key_deleted")
 def key_deleted() -> Result:
+    owner_only()
     key_id = field("key_id")
-    data = load()
-    data["keys"] = [k for k in data["keys"] if k["id"] != key_id]
-    save(data)
+    with store() as data:
+        data["keys"] = [k for k in data["keys"] if k["id"] != key_id]
     return None
 
 
 @trick.handler("key_tested")
 def key_tested() -> Result:
-    """GET /v1/models with the key, and store the models it can call."""
-    data = load()
-    k = find(data, field("key_id"))
+    """GET /v1/models with the key, and store the models it can call. The calls run without the
+    lock; the result goes into the store as it is by then, so changes made meanwhile survive."""
+    owner_only()
+    key_id = field("key_id")
+    k = find(load(), key_id)
     if not k:
         raise Fail("Unknown key")
     models: list[dict[str, str]] = []
@@ -285,54 +312,59 @@ def key_tested() -> Result:
         if not reply.get("has_more"):
             break
         after = reply.get("last_id")
-    now = int(time.time())
-    if status == HTTPStatus.OK:
-        k["models"] = models
-        k["last_test"] = {"ok": True, "at": now}
-        save(data)
-        return {"models": models}
-    message = error_message(status, reply)
-    k["last_test"] = {"ok": False, "at": now, "error": message}
-    save(data)
-    raise Fail(message)
+    ok = status == HTTPStatus.OK
+    message = "" if ok else error_message(status, reply)
+    with store() as data:
+        current = find(data, key_id)
+        if current:  # None: deleted meanwhile, nothing to record
+            last_test: dict[str, Any] = {"ok": ok, "at": int(time.time())}
+            if ok:
+                current["models"] = models
+            else:
+                last_test["error"] = message
+            current["last_test"] = last_test
+    if not ok:
+        raise Fail(message)
+    return {"models": models}
 
 
 @trick.handler("assignment_set")
 def assignment_set() -> Result:
     """Grant, change or revoke one trick's access to a key: models[] and a default effort."""
-    data = load()
-    k = find(data, field("key_id"))
-    grant = field("trick_id")
-    if not k or not grant:
-        raise Fail("key_id and trick_id required")
-    models = field("models")
-    if isinstance(models, str):
-        models = [m for m in models.split(",") if m]
-    assignments = k.setdefault("assignments", {})
-    efforts = k.setdefault("efforts", {})
-    if field("remove"):
-        assignments.pop(grant, None)
-        efforts.pop(grant, None)
-    else:
-        if models is not None:
-            assignments[grant] = list(models)
-        elif grant not in assignments:
-            raise Fail("models required for a new grant")
-        effort = field("effort")
-        if effort is not None:
-            if effort in ("", "default"):
-                efforts.pop(grant, None)
-            elif effort in EFFORTS:
-                efforts[grant] = effort
-            else:
-                raise Fail("effort must be one of " + ", ".join(EFFORTS))
-    save(data)
+    owner_only()
+    with store() as data:
+        k = find(data, field("key_id"))
+        grant = field("trick_id")
+        if not k or not grant:
+            raise Fail("key_id and trick_id required")
+        models = field("models")
+        if isinstance(models, str):
+            models = [m for m in models.split(",") if m]
+        assignments = k.setdefault("assignments", {})
+        efforts = k.setdefault("efforts", {})
+        if field("remove"):
+            assignments.pop(grant, None)
+            efforts.pop(grant, None)
+        else:
+            if models is not None:
+                assignments[grant] = list(models)
+            elif grant not in assignments:
+                raise Fail("models required for a new grant")
+            effort = field("effort")
+            if effort is not None:
+                if effort in ("", "default"):
+                    efforts.pop(grant, None)
+                elif effort in EFFORTS:
+                    efforts[grant] = effort
+                else:
+                    raise Fail("effort must be one of " + ", ".join(EFFORTS))
     return {"assignments": assignments, "efforts": efforts}
 
 
 def granted_key(data: Store, grant: str, model: str, key_id: JSON) -> Key:
     """The key a grant may use for `model`; the Playground may pick any key."""
     if grant == PLAYGROUND:
+        owner_only()
         k = find(data, key_id)
         if not k:
             raise Fail("Pick a key")
