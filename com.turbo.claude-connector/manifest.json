@@ -8,11 +8,18 @@
   "events": {
     "key_added": { "schema": { "label": "string", "key": "string" }, "handler": "scripts/run.sh" },
     "key_deleted": { "schema": { "key_id": "string" }, "handler": "scripts/run.sh" },
-    "key_tested": { "schema": { "key_id": "string" }, "handler": "scripts/run.sh" }
+    "key_tested": { "schema": { "key_id": "string" }, "handler": "scripts/run.sh" },
+    "admin_key_saved": { "schema": { "key": "string" }, "handler": "scripts/run.sh" },
+    "admin_key_deleted": { "schema": {}, "handler": "scripts/run.sh" },
+    "usage_synced": { "schema": {}, "handler": "scripts/run.sh" }
   },
   "queries": {
     "overview": { "params": {}, "handler": "scripts/run.sh", "returns": "object" },
     "list_keys": { "params": {}, "handler": "scripts/run.sh", "returns": "object" },
-    "usage": { "params": {}, "handler": "scripts/run.sh", "returns": "object" }
+    "usage_stats": {
+      "params": { "tz_offset": "string" },
+      "handler": "scripts/run.sh",
+      "returns": "object"
+    }
   }
 }

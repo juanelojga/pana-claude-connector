@@ -23,14 +23,19 @@ describe('call', () => {
 });
 
 describe('createApi', () => {
-  it('unwraps list_keys and usage', async () => {
-    const query = vi.fn(async (name: string) => {
-      if (name === 'list_keys') return { ok: true, keys: [{ id: 'k1' }] };
-      return { ok: true, rows: [{ trick_id: 'com.x' }] };
-    });
+  it('unwraps list_keys', async () => {
+    const query = vi.fn(async () => ({ ok: true, keys: [{ id: 'k1' }] }));
     const api = createApi(stub({ query: query as TrickSdk['query'] }));
     await expect(api.listKeys()).resolves.toEqual([{ id: 'k1' }]);
-    await expect(api.usage()).resolves.toEqual([{ trick_id: 'com.x' }]);
+  });
+
+  it('asks for usage stats in the local time zone', async () => {
+    vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(300); // UTC-5
+    const query = vi.fn(async () => ({ ok: true, days: [] }));
+    const api = createApi(stub({ query: query as TrickSdk['query'] }));
+    await expect(api.usageStats()).resolves.toMatchObject({ days: [] });
+    expect(query).toHaveBeenCalledWith('usage_stats', { tz_offset: '-300' });
+    vi.restoreAllMocks();
   });
 
   it('sends events with their payloads', async () => {

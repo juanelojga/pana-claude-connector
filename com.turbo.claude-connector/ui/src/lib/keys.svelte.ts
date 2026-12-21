@@ -3,6 +3,7 @@
 // moment, so refetch on `mano-trick-data-changed`, on becoming visible, and on a light
 // poll while visible; skip unchanged data so focus and scroll survive.
 import type { Api, Key } from './api';
+import { watchTrick } from './watch';
 
 export type Status = 'loading' | 'ready' | 'error';
 
@@ -85,22 +86,6 @@ export class KeysStore {
 
   /** Start listening for changes. Returns the cleanup function (use it from onMount). */
   watch(pollMs = 10_000): () => void {
-    const onMessage = (event: MessageEvent) => {
-      if (event.source !== window.parent) return; // only the Pana app
-      const d = event.data;
-      if (d?.type === 'mano-trick-data-changed' && d.trick_id === this.#api.trickId)
-        void this.refresh();
-    };
-    const onVisible = () => {
-      if (!document.hidden) void this.refresh();
-    };
-    const timer = setInterval(onVisible, pollMs);
-    window.addEventListener('message', onMessage);
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      clearInterval(timer);
-      window.removeEventListener('message', onMessage);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
+    return watchTrick(this.#api.trickId, this.refresh, pollMs);
   }
 }

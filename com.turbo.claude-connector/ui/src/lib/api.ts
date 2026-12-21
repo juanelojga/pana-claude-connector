@@ -17,14 +17,39 @@ export interface Key {
   created_at: number | null;
 }
 
-export interface UsageRow {
-  trick_id: string;
-  model: string;
-  key: string;
-  calls: number;
-  input_tokens: number;
-  output_tokens: number;
-  errors: number;
+/** Tokens as Anthropic counts them. input is uncached input; cache_write is cache creation. */
+export interface Tokens {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+  total: number;
+}
+
+/** One local day (YYYY-MM-DD). */
+export interface Day extends Tokens {
+  date: string;
+}
+
+export interface Sync {
+  ok: boolean;
+  at: number;
+  error?: string;
+}
+
+export interface UsageStats {
+  admin_key: { masked: string } | null;
+  last_sync: Sync | null;
+  /** Usage is complete up to this unix time (the end of the newest synced hour). */
+  usage_through: number | null;
+  today: Day;
+  yesterday: Day;
+  last_7_days: Tokens;
+  last_30_days: Tokens;
+  /** The last 30 local days, oldest first. */
+  days: Day[];
+  /** In USD. Cost is reported per UTC day, so today's arrives tomorrow. */
+  cost: { currency: string; month_to_date: number; last_month: number; through: string | null };
 }
 
 export interface KeyAddedReply extends Result {
@@ -36,7 +61,9 @@ export interface KeyTestedReply extends Result {
 }
 
 export type ListKeysReply = Result & { keys: Key[] };
-export type UsageReply = Result & { rows: UsageRow[] };
+export type AdminKeySavedReply = Result & { admin_key: { masked: string } };
+export type UsageSyncedReply = Result & { hours: number; days: number; complete: boolean };
+export type UsageStatsReply = Result & UsageStats;
 
 // pana:types (npm run trick:add inserts reply types above this line)
 
@@ -57,7 +84,15 @@ export function createApi(trick: TrickSdk) {
       call(trick.sendEvent<KeyTestedReply>('key_tested', input)),
     listKeys: async (): Promise<Key[]> =>
       (await call(trick.query<ListKeysReply>('list_keys'))).keys,
-    usage: async (): Promise<UsageRow[]> => (await call(trick.query<UsageReply>('usage'))).rows,
+    adminKeySaved: (input: { key: string }) =>
+      call(trick.sendEvent<AdminKeySavedReply>('admin_key_saved', input)),
+    adminKeyDeleted: () => call(trick.sendEvent<Result>('admin_key_deleted')),
+    usageSynced: () => call(trick.sendEvent<UsageSyncedReply>('usage_synced')),
+    /** Stats for the browser's local day: tz_offset is minutes east of UTC. */
+    usageStats: async (): Promise<UsageStats> => {
+      const tz_offset = String(-new Date().getTimezoneOffset());
+      return call(trick.query<UsageStatsReply>('usage_stats', { tz_offset }));
+    },
     // pana:api (npm run trick:add inserts methods above this line)
   };
 }
