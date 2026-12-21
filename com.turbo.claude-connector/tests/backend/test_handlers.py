@@ -86,48 +86,11 @@ class Handlers(unittest.TestCase):
         missing = self.run_handler("EVENT", "key_tested", key_id="nope")
         self.assertEqual(missing, {"ok": False, "error": "Unknown key"})
 
-    def test_assignment_set_replies(self) -> None:
-        key_id = self.add_key()
-        reply = self.run_handler(
-            "EVENT", "assignment_set", key_id=key_id, trick_id="com.x", models=["claude-opus-4-6"]
-        )
-        self.assertEqual(
-            reply, {"ok": True, "assignments": {"com.x": ["claude-opus-4-6"]}, "efforts": {}}
-        )
-
-    def test_messages_replies(self) -> None:
-        key_id = self.add_key()
-        self.run_handler(
-            "EVENT", "assignment_set", key_id=key_id, trick_id="com.x", models=["claude-opus-4-6"]
-        )
-        reply = self.run_handler(
-            "EVENT",
-            "messages",
-            trick_id="com.x",
-            model="claude-opus-4-6",
-            messages=[{"role": "user", "content": "hi"}],
-        )
-        self.assertEqual((reply["ok"], reply["text"], reply["effort"]), (True, "Hello!", None))
-        refused = self.run_handler("EVENT", "messages", trick_id="com.y", model="m", messages="hi")
-        self.assertEqual(
-            refused, {"ok": False, "error": "Trick com.y has no Anthropic key assigned"}
-        )
-
     def test_list_keys_replies(self) -> None:
         self.add_key()
         (key,) = self.run_handler("QUERY", "list_keys")["keys"]
         self.assertEqual(key["label"], "Personal")
         self.assertNotIn(GOOD_KEY, json.dumps(key))
-
-    def test_list_tricks_replies(self) -> None:
-        folder = self.data.parent / "tricks" / "com.a"
-        folder.mkdir(parents=True)
-        (folder / "manifest.json").write_text(json.dumps({"id": "com.a", "name": "A"}))
-        self.env["CC_TRICK_DIRS"] = str(folder.parent)
-        reply = self.run_handler("QUERY", "list_tricks")
-        self.assertEqual(
-            reply, {"ok": True, "tricks": [{"id": "com.a", "name": "A", "system": False}]}
-        )
 
     def test_usage_replies(self) -> None:
         self.assertEqual(self.run_handler("QUERY", "usage"), {"ok": True, "rows": []})

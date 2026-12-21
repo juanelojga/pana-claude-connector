@@ -1,9 +1,7 @@
 """Handlers for com.turbo.claude-connector. See docs/backend.md for the contract.
 
-The user's own Anthropic API keys, and the gate other tricks go through to call Claude with them.
-Keys live in $TRICK_APP_SUPPORT/keys.json (mode 600) and are never returned raw. Each key has
-assignments: grant id (a trick id, or "<trick id>#<use>") -> the model ids it may call.
-Calls are logged per grant and model in data.db.
+The user's own Anthropic API keys. Keys live in $TRICK_APP_SUPPORT/keys.json (mode 600) and are
+never returned raw. Calls logged by earlier versions stay in data.db and show on the Usage tab.
 
 pana_trick.py is shared by every trick; do not edit it here.
 
@@ -14,7 +12,6 @@ Try it: TRICK_APP_SUPPORT=/tmp/cc TRICK_PAYLOAD_LABEL='"Me"' TRICK_PAYLOAD_KEY='
 import fcntl
 import json
 import os
-import re
 import sqlite3
 import time
 import urllib.error
@@ -37,11 +34,8 @@ MIGRATIONS = [
 trick = Trick(MIGRATIONS)
 
 TRICK_ID: Final = "com.turbo.claude-connector"
-PLAYGROUND: Final = "playground"  # the GUI's own grant: any key, any model
-EFFORTS: Final = ("low", "medium", "high", "max")
 DEFAULT_API: Final = "https://api.anthropic.com/v1"
 MASK_MIN_LENGTH: Final = 12  # shorter keys show only "…"
-DEFAULT_TRICK_DIRS: Final = "/home/mano/tricks:/opt/mano/tricks"
 
 type JSON = Any  # a decoded JSON value: callers check its shape
 type Key = dict[str, Any]
@@ -52,17 +46,7 @@ type Store = dict[str, list[Key]]
 
 
 def field(name: str, default: object = None) -> JSON:
-    """An event field, schema or not. Large fields (messages, system) may come in the JSON file
-    named by CC_PAYLOAD_FILE, since each env var caps at 128 KB. A value that is not JSON is
-    taken as the raw string, as callers of earlier versions sent it."""
-    path = trick.env.get("CC_PAYLOAD_FILE")
-    if path:
-        try:
-            data = json.loads(Path(path).read_text())
-        except (OSError, ValueError):
-            data = {}
-        if isinstance(data, dict) and name in data:
-            return data[name]
+    """An event field, schema or not. A value that is not JSON is taken as the raw string."""
     raw = trick.env.get(f"TRICK_PAYLOAD_{name.upper()}")
     if raw is None:
         return default
@@ -123,7 +107,7 @@ def store() -> Iterator[Store]:
 
 
 def owner_only() -> None:
-    """Keys and grants are the owner's: a guest of a shared copy may not change or spend them."""
+    """Keys are the owner's: a guest of a shared copy may not change them."""
     if trick.env.get("TRICK_CALLER_ROLE") == "guest":
         raise Fail("Only the owner can manage Anthropic keys.")
 
@@ -136,30 +120,14 @@ def mask(secret: str) -> str:
     return secret[:7] + "…" + secret[-4:] if len(secret) > MASK_MIN_LENGTH else "…"
 
 
-def effort_levels(model: str) -> list[str]:
-    """Effort (output_config.effort) support by model id. Opus 4.5: low/medium/high; Opus 4.6+,
-    Sonnet 4.6+ and any later family: all, including max. Haiku and older models: none."""
-    m = re.match(r"claude-(opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?:-|$)", model or "")
-    if not m or m.group(1) == "haiku":
-        return []
-    version = (int(m.group(2)), int(m.group(3) or 0))
-    if version >= (4, 6):
-        return list(EFFORTS)
-    if m.group(1) == "opus" and version == (4, 5):
-        return ["low", "medium", "high"]
-    return []
-
-
 def public(k: Key) -> Key:
-    """A key as the GUI and other tricks see it: masked, never the secret."""
+    """A key as the GUI sees it: masked, never the secret."""
     return {
         "id": k["id"],
         "label": k["label"],
         "masked": mask(k["key"]),
-        "models": [{**m, "effort": effort_levels(m["id"])} for m in k.get("models", [])],
+        "models": k.get("models", []),
         "last_test": k.get("last_test"),
-        "assignments": k.get("assignments", {}),
-        "efforts": k.get("efforts", {}),
         "created_at": k.get("created_at"),
     }
 
@@ -230,25 +198,6 @@ def import_legacy_usage() -> None:
     old.rename(old.with_name("usage.db.imported"))
 
 
-def log_call(key_id: str, grant: str, model: str, reply: JSON, ok: bool) -> None:
-    u = reply.get("usage") if isinstance(reply, dict) else None
-    u = u if isinstance(u, dict) else {}
-    with trick.db() as conn:
-        conn.execute(
-            "INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                int(time.time()),
-                key_id,
-                grant,
-                model,
-                u.get("input_tokens", 0),
-                u.get("output_tokens", 0),
-                1 if ok else 0,
-            ),
-        )
-    (trick.data_dir / "data.db").chmod(0o600)
-
-
 # Handlers ---------------------------------------------------------------------
 
 
@@ -274,7 +223,6 @@ def key_added() -> Result:
             "label": label or f"Key {len(data['keys']) + 1}",
             "key": key,
             "models": [],
-            "assignments": {},
             "created_at": int(time.time()),
         }
         data["keys"].append(k)
@@ -328,148 +276,9 @@ def key_tested() -> Result:
     return {"models": models}
 
 
-@trick.handler("assignment_set")
-def assignment_set() -> Result:
-    """Grant, change or revoke one trick's access to a key: models[] and a default effort."""
-    owner_only()
-    with store() as data:
-        k = find(data, field("key_id"))
-        grant = field("trick_id")
-        if not k or not grant:
-            raise Fail("key_id and trick_id required")
-        models = field("models")
-        if isinstance(models, str):
-            models = [m for m in models.split(",") if m]
-        assignments = k.setdefault("assignments", {})
-        efforts = k.setdefault("efforts", {})
-        if field("remove"):
-            assignments.pop(grant, None)
-            efforts.pop(grant, None)
-        else:
-            if models is not None:
-                assignments[grant] = list(models)
-            elif grant not in assignments:
-                raise Fail("models required for a new grant")
-            effort = field("effort")
-            if effort is not None:
-                if effort in ("", "default"):
-                    efforts.pop(grant, None)
-                elif effort in EFFORTS:
-                    efforts[grant] = effort
-                else:
-                    raise Fail("effort must be one of " + ", ".join(EFFORTS))
-    return {"assignments": assignments, "efforts": efforts}
-
-
-def granted_key(data: Store, grant: str, model: str, key_id: JSON) -> Key:
-    """The key a grant may use for `model`; the Playground may pick any key."""
-    if grant == PLAYGROUND:
-        owner_only()
-        k = find(data, key_id)
-        if not k:
-            raise Fail("Pick a key")
-        return k
-    candidates = [
-        c
-        for c in data["keys"]
-        if grant in c.get("assignments", {}) and (not key_id or c["id"] == key_id)
-    ]
-    if not candidates:
-        raise Fail(f"Trick {grant} has no Anthropic key assigned")
-    k = next((c for c in candidates if model in c["assignments"][grant]), None)
-    if not k:
-        raise Fail(f"Model {model} is not allowed for {grant}")
-    return k
-
-
-def chosen_effort(k: Key, grant: str) -> str | None:
-    """The caller's effort, else the grant's default. None: let Anthropic decide."""
-    effort = field("effort")
-    if effort in (None, "", "default") and grant != PLAYGROUND:
-        effort = k.get("efforts", {}).get(grant)
-    if effort in (None, "", "default"):
-        return None
-    if effort not in EFFORTS:
-        raise Fail("effort must be one of " + ", ".join(EFFORTS))
-    return str(effort)
-
-
-def request_body(model: str, msgs: JSON, applied: str | None) -> dict[str, JSON]:
-    try:
-        max_tokens = int(field("max_tokens") or 1024)
-    except (TypeError, ValueError):
-        raise Fail("max_tokens must be a whole number") from None
-    body: dict[str, JSON] = {"model": model, "messages": msgs, "max_tokens": max_tokens}
-    if applied:
-        body["output_config"] = {"effort": applied}
-    system = field("system")
-    if system:
-        body["system"] = system
-    for extra in ("temperature", "stop_sequences"):
-        value = field(extra)
-        if value is not None:
-            body[extra] = value
-    return body
-
-
-@trick.handler("messages")
-def messages() -> Result:
-    """Call POST /v1/messages for another trick, with the key the user granted it."""
-    grant, model, use = field("trick_id"), field("model"), field("use")
-    if use and grant != PLAYGROUND:
-        grant = f"{grant}#{use}"  # grants are per use, not per trick
-    msgs = field("messages")
-    if isinstance(msgs, str):
-        try:
-            msgs = json.loads(msgs)
-        except ValueError:
-            msgs = [{"role": "user", "content": msgs}]
-    if not grant or not model or not msgs:
-        raise Fail("trick_id, model and messages are required")
-    grant, model = str(grant), str(model)
-    k = granted_key(load(), grant, model, field("key_id"))
-    effort = chosen_effort(k, grant)
-    applied = effort if effort in effort_levels(model) else None
-    timeout = int(trick.env.get("CC_TIMEOUT") or 120)
-    body = request_body(model, msgs, applied)
-    status, reply = api("POST", "/messages", k["key"], body, timeout=timeout)
-    ok = status == HTTPStatus.OK
-    log_call(k["id"], grant, model, reply, ok)
-    if not ok:
-        raise Fail(error_message(status, reply))
-    content = reply.get("content", [])
-    answer = "".join(b.get("text", "") for b in content if b.get("type") == "text")
-    return {"text": answer, "effort": applied, "response": reply}
-
-
 @trick.handler("list_keys")
 def list_keys() -> Result:
     return {"keys": [public(k) for k in load()["keys"]]}
-
-
-@trick.handler("list_tricks")
-def list_tricks() -> Result:
-    """Installed tricks, one grant per trick, or one per use it declares in `claude_uses`."""
-    found: list[dict[str, Any]] = []
-    roots = (trick.env.get("CC_TRICK_DIRS") or DEFAULT_TRICK_DIRS).split(":")
-    manifests = sorted(p for root in roots if root for p in Path(root).glob("*/manifest.json"))
-    for path in manifests:
-        try:
-            m = json.loads(path.read_text())
-            if m.get("id") == TRICK_ID:
-                continue
-            name = m.get("name", m["id"])
-            system = str(path).startswith("/opt/")
-            uses = m.get("claude_uses") or []
-            if not uses:
-                found.append({"id": m["id"], "name": name, "system": system})
-            found += [
-                {"id": f"{m['id']}#{u['id']}", "name": f"{name}: {u['name']}", "system": system}
-                for u in uses
-            ]
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            trick.log(f"list_tricks: skipped {path}")
-    return {"tricks": found}
 
 
 @trick.handler("usage")

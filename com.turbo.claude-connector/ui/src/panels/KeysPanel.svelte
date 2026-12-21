@@ -14,7 +14,7 @@
     if (tests[k.id]) return tests[k.id];
     if (!k.last_test) return null;
     return k.last_test.ok
-      ? { ok: true, text: `Valid · ${k.models.length} models` }
+      ? { ok: true, text: 'Valid' }
       : { ok: false, text: k.last_test.error ?? 'Test failed' };
   }
 
@@ -23,8 +23,8 @@
     testing[id] = true;
     delete tests[id];
     try {
-      const r = await api.keyTested({ key_id: id });
-      tests[id] = { ok: true, text: `Valid · ${r.models.length} models available` };
+      await api.keyTested({ key_id: id });
+      tests[id] = { ok: true, text: 'Valid' };
     } catch (error) {
       tests[id] = { ok: false, text: error instanceof Error ? error.message : 'Test failed' };
     } finally {
@@ -120,19 +120,7 @@
       {@const s = status(k)}
       <div class="pana-card">
         <h3 class="pana-card__title">{k.label}</h3>
-        <p class="mono">
-          {k.masked} · {Object.keys(k.assignments).length}
-          {Object.keys(k.assignments).length === 1 ? 'trick' : 'tricks'}
-        </p>
-        {#if k.models.length}
-          <div class="chips" aria-label="Models">
-            {#each k.models as m (m.id)}
-              <span class="pana-token pana-token--sm">
-                <span class="pana-token__label">{m.id}</span>
-              </span>
-            {/each}
-          </div>
-        {/if}
+        <p class="mono">{k.masked}</p>
         {#if s}
           <div
             class="pana-field__status pana-field__status--{s.ok ? 'success' : 'error'}"
@@ -258,7 +246,7 @@
       </div>
     </div>
     <div class="pana-dialog__content">
-      <span id="confirm-delete-text">Tricks assigned to it will lose access.</span>
+      <span id="confirm-delete-text">This can't be undone.</span>
     </div>
     <div class="pana-dialog__footer">
       <!-- AlertDialog puts autofocus on the least destructive button. -->
