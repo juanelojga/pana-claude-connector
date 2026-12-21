@@ -1,7 +1,7 @@
 {
   "id": "com.turbo.claude-connector",
   "name": "Claude Connector",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "icon": "hugeicons:key-01",
   "entrypoint": "gui/index.html",
   "app_support_dir": "com.turbo.claude-connector",
