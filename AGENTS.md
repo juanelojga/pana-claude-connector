@@ -1,6 +1,8 @@
-# pana-system-design
+# pana-claude-connector
 
-Docs and tooling for building **Pana tricks**: apps that run inside Pana, the personal AI agent. Each trick is a folder holding:
+Home of **Claude Connector** (`com.turbo.claude-connector/`), the Pana trick that holds the user's Anthropic API keys, lets other tricks call Claude through its `messages` event, and syncs Claude usage and cost. Its handlers are documented in its `SKILL.md`; [ADR 0001](docs/adr/0001-claude-connector-local-http-no-grants.md) explains why other tricks call it over local HTTP and why `trick_id` never decides access.
+
+The repo is built on the `pana-system-design` scaffold: docs and tooling for building **Pana tricks**, apps that run inside Pana, the personal AI agent. Each trick is a folder holding:
 
 - `manifest.json`
 - `SKILL.md`, the agent's instructions
@@ -35,7 +37,7 @@ npm run trick:verify -- com.you.todo    # before every commit
 - **Render data as text in Svelte, never with `{@html}`.** Copy design-system markup from `docs/components/<id>.md` and keep every `role`, `aria-*` and `data-*` attribute.
 - **Query params arrive as strings.** Declare them `string` in the manifest and convert them with `trick.param(key, int)`.
 - **Some docs are generated: never edit them by hand.** `docs/README.md`, `docs/components/`, `docs/templates/` and `docs/tokens.md` come from `scripts/generate-docs.mjs` (run `npm run docs`). All the other `docs/*.md` files are written by hand.
-- **Branches.** Open every PR against `release/next`. `main` changes only through a release PR from `release/next`. Backstage installs `main` on Production, `release/next` on Development and any other branch on Preview.
+- **Branches.** Open every PR against `release/next` (`gh pr create --base release/next`: GitHub's default branch is `main`). `main` changes only through a release PR from `release/next`. Backstage installs `main` on Production, `release/next` on Development and any other branch on Preview.
 - **PRs never touch a trick's `version`.** `.github/workflows/bump.yml` bumps the patch version of every trick a merge into `release/next` or `main` changed, then merges `main` back into `release/next`.
 - **Missing platform facts.** When the docs don't cover the SDK, Backstage, the host or the validator, follow [ask-pana](.agents/skills/ask-pana/SKILL.md) to verify the facts.
 
