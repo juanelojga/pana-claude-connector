@@ -50,7 +50,33 @@ export interface UsageStats {
   days: Day[];
   /** In USD. Cost is reported per UTC day, so today's arrives tomorrow. */
   cost: { currency: string; month_to_date: number; last_month: number; through: string | null };
+  /** messages calls per caller trick over the last 30 days, busiest first. */
+  calls: TrickCalls[];
 }
+
+/** One caller trick's messages calls. trick_id is what the caller said it is. */
+export interface TrickCalls {
+  trick_id: string;
+  calls: number;
+  input: number;
+  output: number;
+  errors: number;
+}
+
+/** A model some tested key can call, with the keys that list it. */
+export interface ListedModel extends Model {
+  key_ids: string[];
+}
+
+/** A type, not an interface: sendEvent takes a Record. */
+export type MessagesInput = {
+  trick_id: string;
+  model: string;
+  messages: string | { role: 'user' | 'assistant'; content: unknown }[];
+  max_tokens?: number;
+  system?: string;
+  key_id?: string;
+};
 
 export interface KeyAddedReply extends Result {
   key: Key;
@@ -64,6 +90,14 @@ export type ListKeysReply = Result & { keys: Key[] };
 export type AdminKeySavedReply = Result & { admin_key: { masked: string } };
 export type UsageSyncedReply = Result & { hours: number; days: number; complete: boolean };
 export type UsageStatsReply = Result & UsageStats;
+
+export type ListModelsReply = Result & { models: ListedModel[]; fetched_at: number | null };
+export type MessagesReply = Result & {
+  text: string;
+  model: string;
+  stop_reason: string | null;
+  usage: { input: number; output: number };
+};
 
 // pana:types (npm run trick:add inserts reply types above this line)
 
@@ -93,6 +127,8 @@ export function createApi(trick: TrickSdk) {
       const tz_offset = String(-new Date().getTimezoneOffset());
       return call(trick.query<UsageStatsReply>('usage_stats', { tz_offset }));
     },
+    messages: (input: MessagesInput) => call(trick.sendEvent<MessagesReply>('messages', input)),
+    listModels: () => call(trick.query<ListModelsReply>('list_models')),
     // pana:api (npm run trick:add inserts methods above this line)
   };
 }

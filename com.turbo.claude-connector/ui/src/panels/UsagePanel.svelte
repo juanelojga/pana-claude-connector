@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Api, Tokens } from '../lib/api';
+  import type { Api, Tokens, TrickCalls } from '../lib/api';
   import { toast } from '../lib/design';
   import Icon from '../lib/Icon.svelte';
   import { UsageStore } from '../lib/usage.svelte';
@@ -87,6 +87,42 @@
   const week = $derived(store.stats ? [...store.stats.days.slice(-7)].reverse() : []);
 </script>
 
+{#snippet trickCalls(calls: TrickCalls[])}
+  <section class="stack" aria-labelledby="calls-title">
+    <h3 class="pana-section__title table-title" id="calls-title">Calls by trick, last 30 days</h3>
+    {#if calls.length}
+      <div class="pana-table-scroll">
+        <table class="pana-table pana-table--compact" aria-labelledby="calls-title">
+          <thead>
+            <tr>
+              <th scope="col">Trick</th>
+              <th scope="col" data-align="end">Calls</th>
+              <th scope="col" data-align="end">Tokens</th>
+              <th scope="col" data-align="end">Errors</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each calls as c (c.trick_id)}
+              <tr>
+                <!-- Break only after a dot: com.turbo.<wbr>tugestion, never mid-word. -->
+                <td class="mono trick-id">
+                  {#each c.trick_id.split('.') as part, i (i)}{#if i}.<wbr />{/if}{part}{/each}
+                </td>
+                <td data-align="end">{count(c.calls)}</td>
+                <td data-align="end">{count(c.input + c.output)}</td>
+                <td data-align="end">{count(c.errors)}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+      <p class="supporting">Each trick names itself when it calls, so these are its own words.</p>
+    {:else}
+      <p class="supporting">No trick has called Claude through this connector yet.</p>
+    {/if}
+  </section>
+{/snippet}
+
 {#if store.status === 'loading'}
   <div class="loading" aria-busy="true" aria-label="Loading usage">
     {#each [0, 1, 2] as i (i)}
@@ -163,6 +199,7 @@
         </button>
       </div>
     </form>
+    {@render trickCalls(store.stats.calls)}
   </div>
 {:else}
   {@const stats = store.stats}
@@ -272,6 +309,8 @@
     </div>
 
     <p class="supporting">To keep this current, ask Pana: "Every hour, sync my Claude usage."</p>
+
+    {@render trickCalls(stats.calls)}
 
     <div class="key-row">
       <p class="mono">Admin key {stats.admin_key?.masked}</p>

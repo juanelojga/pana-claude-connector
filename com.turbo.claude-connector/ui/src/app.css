@@ -104,3 +104,14 @@
   justify-content: space-between;
   gap: var(--pana-space-2);
 }
+
+/* "Calls by trick" sits above a bare table, not a card, so its title starts at the edge. */
+.pana-section__title.table-title {
+  margin: 0;
+  padding-inline: 0;
+}
+
+/* A trick id breaks only at its dots (the markup adds <wbr>), never mid-word. */
+.trick-id {
+  overflow-wrap: normal;
+}

@@ -125,6 +125,27 @@ class Handlers(unittest.TestCase):
         bad = self.run_handler("QUERY", "usage_stats", tz_offset="abc")
         self.assertFalse(bad["ok"])
 
+    def test_messages_replies(self) -> None:
+        key_id = self.add_key()
+        self.run_handler("EVENT", "key_tested", key_id=key_id)
+        messages = [{"role": "user", "content": 'say "hi"\nñ'}]
+        reply = self.run_handler(
+            "EVENT", "messages", trick_id="com.you.app", model="claude-haiku-4-5", messages=messages
+        )
+        self.assertEqual(reply["text"], 'Echo: say "hi"\nñ')
+        self.assertEqual(reply["usage"], {"input": 12, "output": 7})
+        stats = self.run_handler("QUERY", "usage_stats", tz_offset="0")
+        self.assertEqual(stats["calls"][0]["trick_id"], "com.you.app")
+
+    def test_list_models_replies(self) -> None:
+        key_id = self.add_key()
+        self.run_handler("EVENT", "key_tested", key_id=key_id)
+        reply = self.run_handler("QUERY", "list_models")
+        self.assertEqual(
+            [(m["id"], m["key_ids"]) for m in reply["models"]],
+            [("claude-opus-4-6", [key_id]), ("claude-haiku-4-5", [key_id])],
+        )
+
     # pana:tests (npm run trick:add inserts handler tests above this line)
 
 
