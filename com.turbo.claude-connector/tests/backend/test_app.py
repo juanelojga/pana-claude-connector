@@ -2,6 +2,7 @@
 Anthropic API. Run with backend/ on the path: bash tests/run.sh."""
 
 import json
+import sqlite3
 import stat
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from unittest import mock
 
 from app import trick
 from fake_anthropic import ADMIN_KEY, GOOD_KEY, FakeAnthropic
+from pana_trick import Fail
 
 NOW = 1_797_867_000  # 2026-12-21 15:30 UTC
 
@@ -242,6 +244,207 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(self.call("admin_key_deleted"), refused)
         self.assertEqual(self.call("usage_synced"), refused)
         self.assertTrue(self.stats()["ok"])
+
+    # Models and messages ------------------------------------------------------
+
+    def ask(self, **payload: object) -> dict[str, Any]:
+        return self.call(
+            "messages", **{"trick_id": "com.you.app", "model": "claude-haiku-4-5", **payload}
+        )
+
+    def test_models_come_from_every_tested_key(self) -> None:
+        self.assertEqual(self.call("list_models"), {"ok": True, "models": [], "fetched_at": None})
+        first = self.tested_key()
+        second = self.tested_key()
+        self.add_key(label="Untested")
+        reply = self.call("list_models")
+        self.assertEqual(
+            reply["models"],
+            [
+                {"id": "claude-opus-4-6", "name": "Claude Opus 4.6", "key_ids": [first, second]},
+                {"id": "claude-haiku-4-5", "name": "Claude Haiku 4.5", "key_ids": [first, second]},
+            ],
+        )
+        self.assertIsInstance(reply["fetched_at"], int)
+
+    def test_list_models_never_calls_anthropic(self) -> None:
+        self.tested_key()
+        with mock.patch("app.api", side_effect=AssertionError("no network")):
+            self.assertTrue(self.call("list_models")["ok"])
+
+    def test_messages_replies_with_text_and_usage(self) -> None:
+        self.tested_key()
+        reply = self.ask(messages=[{"role": "user", "content": "hi"}], system="Be brief")
+        self.assertEqual(
+            reply,
+            {
+                "ok": True,
+                "text": "Echo: hi",
+                "model": "claude-haiku-4-5",
+                "stop_reason": "end_turn",
+                "usage": {"input": 12, "output": 7},
+            },
+        )
+        (sent,) = self.fake.requests
+        self.assertEqual(sent["max_tokens"], 1024)
+        self.assertEqual(sent["system"], "Be brief")
+
+    def test_a_plain_string_is_one_user_message(self) -> None:
+        self.tested_key()
+        self.assertEqual(self.ask(messages="hello", max_tokens=50)["text"], "Echo: hello")
+        (sent,) = self.fake.requests
+        self.assertEqual(sent["messages"], [{"role": "user", "content": "hello"}])
+        self.assertEqual(sent["max_tokens"], 50)
+        self.assertNotIn("system", sent)
+
+    def test_messages_checks_its_input(self) -> None:
+        self.assertEqual(
+            self.ask(messages="hi"),
+            {"ok": False, "error": "Add an Anthropic key in Claude Connector first."},
+        )
+        self.tested_key()
+        cases: dict[str, dict[str, object]] = {
+            "trick_id is required": {"trick_id": " ", "messages": "hi"},
+            "model is required": {"model": "", "messages": "hi"},
+            "messages is required": {},
+            "messages must be a list of messages or a string": {"messages": 3},
+            "max_tokens must be a positive integer": {"messages": "hi", "max_tokens": 0},
+            "Unknown key": {"messages": "hi", "key_id": "nope"},
+            "system must be a string": {"messages": "hi", "system": ["x"]},
+        }
+        for error, payload in cases.items():
+            with self.subTest(error):
+                self.assertEqual(self.ask(**payload), {"ok": False, "error": error})
+        self.assertEqual(self.fake.requests, [])
+
+    def test_messages_picks_a_key_that_lists_the_model(self) -> None:
+        bad = self.add_key(key="sk-ant-bad-0000000000", label="Untested")
+        good = self.tested_key()
+        self.assertTrue(self.ask(messages="hi")["ok"])
+        self.assertEqual(self.ask(messages="hi", key_id=bad)["error"][:9], "Anthropic")
+        # A model no key lists (a newer one, say) still goes to the first key.
+        self.assertFalse(self.ask(messages="hi", model="claude-next")["ok"])
+        rows = self.calls()
+        self.assertEqual([r["key_id"] for r in rows], [good, bad, bad])
+
+    def test_any_model_id_is_passed_through(self) -> None:
+        key_id = self.tested_key()
+        keys = self.data / "keys.json"
+        data = json.loads(keys.read_text())
+        data["keys"][0]["models"] = []  # the list predates the model
+        keys.write_text(json.dumps(data))
+        self.assertTrue(self.ask(messages="hi", key_id=key_id)["ok"])
+
+    def test_an_unknown_model_refreshes_the_list(self) -> None:
+        key_id = self.tested_key()
+        keys = self.data / "keys.json"
+        data = json.loads(keys.read_text())
+        data["keys"][0]["models"].append({"id": "claude-gone", "name": "Retired"})
+        keys.write_text(json.dumps(data))
+        reply = self.ask(messages="hi", model="claude-gone")
+        self.assertEqual(reply, {"ok": False, "error": "model: claude-gone (HTTP 404)"})
+        ids = [m["id"] for m in self.call("list_models")["models"]]
+        self.assertNotIn("claude-gone", ids)
+        self.assertEqual(self.call("list_keys")["keys"][0]["id"], key_id)
+
+    def test_a_list_older_than_a_week_is_refreshed_first(self) -> None:
+        self.tested_key()
+        keys = self.data / "keys.json"
+        data = json.loads(keys.read_text())
+        data["keys"][0]["last_test"]["at"] = NOW - 8 * 86400
+        keys.write_text(json.dumps(data))
+        with self.at_now():
+            self.assertTrue(self.ask(messages="hi")["ok"])
+        self.assertEqual(self.call("list_models")["fetched_at"], NOW)
+        with self.at_now(), mock.patch("app.refresh_models") as refresh:
+            self.ask(messages="hi")
+        refresh.assert_not_called()
+
+    def test_a_failed_refresh_keeps_the_last_good_list_time(self) -> None:
+        with mock.patch("app.time.time", return_value=NOW - 3600):
+            good = self.tested_key()
+            revoked = self.tested_key()
+        keys = self.data / "keys.json"
+        data = json.loads(keys.read_text())
+        data["keys"][1]["key"] = "sk-ant-revoked-000000"
+        keys.write_text(json.dumps(data))
+        with self.at_now():
+            self.assertFalse(self.call("key_tested", key_id=revoked)["ok"])
+        reply = self.call("list_models")
+        self.assertEqual(reply["models"][0]["key_ids"], [good])  # the revoked key drops out
+        self.assertEqual(reply["fetched_at"], NOW - 3600)
+
+    def test_a_stale_list_and_an_unknown_model_refresh_once(self) -> None:
+        self.tested_key()
+        keys = self.data / "keys.json"
+        data = json.loads(keys.read_text())
+        data["keys"][0]["last_test"]["at"] = NOW - 8 * 86400
+        keys.write_text(json.dumps(data))
+        with self.at_now(), mock.patch("app.refresh_models", return_value=None) as refresh:
+            self.assertFalse(self.ask(messages="hi", model="claude-gone")["ok"])
+        self.assertEqual(refresh.call_count, 1)
+
+    def test_a_key_deleted_during_the_call_keeps_the_real_error(self) -> None:
+        self.tested_key()
+        with mock.patch("app.refresh_models", side_effect=Fail("Unknown key")):
+            reply = self.ask(messages="hi", model="claude-gone")
+        self.assertEqual(reply, {"ok": False, "error": "model: claude-gone (HTTP 404)"})
+
+    def test_the_claude_call_gets_only_the_time_left(self) -> None:
+        self.tested_key()
+        clock = iter([0.0, 20.0])  # 20 s gone (a slow refresh, say) before the call
+        seen: list[float] = []
+
+        def fake_api(*_args: object, timeout: float = 0, **_kw: object) -> tuple[int, Any]:
+            seen.append(timeout)
+            return 200, {"content": [], "usage": {}}
+
+        with (
+            mock.patch("app.time.monotonic", lambda: next(clock, 20.0)),
+            mock.patch("app.api", side_effect=fake_api),
+        ):
+            self.assertTrue(self.ask(messages="hi")["ok"])
+        self.assertEqual(seen, [4.0])
+
+    def test_calls_are_logged_per_trick_and_kept_90_days(self) -> None:
+        self.tested_key()
+        with mock.patch("app.time.time", return_value=NOW - 91 * 86400):
+            self.ask(messages="old")
+        with self.at_now():
+            self.ask(messages="hi")
+            self.ask(messages="hi", trick_id="com.other.trick", model="claude-gone")
+        rows = self.calls()
+        self.assertEqual(
+            [(r["trick_id"], r["model"], r["input"], r["output"], r["ok"]) for r in rows],
+            [
+                ("com.you.app", "claude-haiku-4-5", 12, 7, 1),
+                ("com.other.trick", "claude-gone", 0, 0, 0),
+            ],
+        )
+        self.assertEqual(
+            self.stats()["calls"],
+            [
+                {"trick_id": "com.other.trick", "calls": 1, "input": 0, "output": 0, "errors": 1},
+                {"trick_id": "com.you.app", "calls": 1, "input": 12, "output": 7, "errors": 0},
+            ],
+        )
+
+    def test_guests_cannot_call_claude(self) -> None:
+        self.tested_key()
+        self.env["TRICK_CALLER_ROLE"] = "guest"
+        self.assertEqual(
+            self.ask(messages="hi"),
+            {"ok": False, "error": "Guests can't call Claude with the owner's keys."},
+        )
+        self.assertTrue(self.call("list_models")["ok"])
+
+    def calls(self) -> list[sqlite3.Row]:
+        conn = sqlite3.connect(self.data / "data.db")
+        conn.row_factory = sqlite3.Row
+        try:
+            return list(conn.execute("SELECT * FROM calls ORDER BY ts, rowid"))
+        finally:
+            conn.close()
 
     def test_overview(self) -> None:
         self.add_admin()

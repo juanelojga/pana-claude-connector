@@ -43,11 +43,13 @@ def report(query: dict[str, list[str]], step: timedelta, results: list[Any]) -> 
 
 
 class FakeAnthropic:
-    """Serves GET /v1/models in two pages, and the usage and cost reports for ADMIN_KEY."""
+    """Serves GET /v1/models in two pages, POST /v1/messages (an echo; unknown models get 404),
+    and the usage and cost reports for ADMIN_KEY. `requests` keeps each messages body."""
 
     def __init__(self) -> None:
         class Handler(BaseHTTPRequestHandler):
             pages: ClassVar[int] = 0
+            requests: ClassVar[list[dict[str, Any]]] = []
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
@@ -87,6 +89,30 @@ class FakeAnthropic:
                 else:
                     self.reply(200, {"data": MODELS[:1], "has_more": True, "last_id": "x"})
 
+            def do_POST(self) -> None:
+                if not self.authorized():
+                    return
+                body = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))))
+                if self.path != "/messages":
+                    self.reply(404, {"type": "error", "error": {"type": "not_found_error"}})
+                    return
+                if body["model"] not in {m["id"] for m in MODELS}:
+                    error = {"type": "not_found_error", "message": f"model: {body['model']}"}
+                    self.reply(404, {"type": "error", "error": error})
+                    return
+                Handler.requests.append(body)
+                last = body["messages"][-1]["content"]
+                self.reply(
+                    200,
+                    {
+                        "model": body["model"],
+                        "content": [{"type": "text", "text": f"Echo: {last}"}],
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 12, "output_tokens": 7},
+                    },
+                )
+
+        self.requests = Handler.requests
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()

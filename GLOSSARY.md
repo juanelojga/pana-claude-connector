@@ -39,6 +39,9 @@ _Avoid_: getter, fetch
 **Overview**:
 The cheap row-count **Query** every **Trick** keeps, used as a smoke test.
 
+**Caller trick**:
+A **Trick** that asks another **Trick** to do work for it, such as calling Claude through Claude Connector. It names itself, so its id can be faked.
+
 **Trick SKILL.md**:
 The instructions that tell **Pana** what each **Handler** does and when to use it, in the words a person would say.
 

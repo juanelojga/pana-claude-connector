@@ -46,6 +46,12 @@
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "trick:dev", "--", "com.turbo.claude-connector", "--port", "5174"],
       "port": 5174
+    },
+    {
+      "name": "claude-connector-preview",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "trick:preview", "--", "com.turbo.claude-connector", "--port", "8767"],
+      "port": 8767
     }
   ]
 }

@@ -80,7 +80,7 @@ Nothing on this page has been run end to end yet. [Open questions](#open-questio
 | **Other env** | `TRICK_ID`, `TRICK_EVENT` or `TRICK_QUERY`, `TRICK_APP_SUPPORT` (data folder), `TRICK_CALLER_ROLE` (`owner` or `guest`). The full server environment is inherited too. [CODE] |
 | **Guests of a shared trick** | Also `TRICK_CALLER_ID`, `TRICK_CALLER_EMAIL`, `TRICK_CALLER_PERMISSION`, set by the server from a signed token, so the guest cannot fake them. Agent and GUI calls look the same. [CODE] |
 | **Output** | Valid JSON on stdout and exit 0, returned verbatim with HTTP 200. Non-zero exit or invalid JSON gives HTTP 500 with a generic error; stderr goes to the server log only. [CODE] |
-| **Timeout** | 30 s, then the handler is killed and the caller gets 504. [CODE] |
+| **Timeout** | 30 s, then the handler is killed and the caller gets 504. The limit is hardcoded and there is no streaming: the caller gets the handler's whole stdout at once. For longer work (a slow model call), return a job id, write the result to the data folder and let the data-changed broadcast repaint the GUI. [CODE, read by Pana on Dec 21 2026] |
 | **Size** | About 2 MiB for the whole environment; larger payloads get "payload too large". [CODE] |
 | **Permissions** | Every handler, `install.sh` and `uninstall.sh` must exist and be executable. [CODE] |
 
@@ -268,6 +268,17 @@ Build the static binary on your laptop (`cargo build --release --target x86_64-u
 - **Waking the agent:** a handler can POST `{"msg": "..."}` (max 500 characters, 1 s debounce) to `/_api/notify`. [CODE]
 - **Shared tricks:** guests' calls (GUI or their Pana) run in the host's folder, against the host's data, with the `TRICK_CALLER_*` values above. Enforce per-guest limits yourself from `TRICK_CALLER_EMAIL` or `TRICK_CALLER_ID`. A revoked share fails with 410 on the next call. [CODE]
 
+### Calling another trick
+
+There is no supported way for one trick to call another. The facts below were read by Pana in the server code, the installer, the trick builder and its validator on Dec 21 2026.
+
+- **The agent is the only documented bridge.** Pana reads trick A's `SKILL.md` and calls A's handler on behalf of trick B, or of the user. [DOC]
+- **No manifest field** exports a handler to other tricks or declares a dependency on one: nothing in the installer, builder or validator reads one. [CODE]
+- **The caller is not identified.** The only caller variables are `TRICK_CALLER_ROLE` and, for guests of a shared trick, `TRICK_CALLER_ID`, `TRICK_CALLER_EMAIL` and `TRICK_CALLER_PERMISSION`. A call from another trick reads as `owner`, with no trick id. A trick id sent in the payload is self-declared and anyone can fake it, so never base limits or billing on it. [CODE]
+- **Undocumented routes work but are not supported.** Requests from the same machine to the local trick API (`localhost:8443/tricks/<id>/_api/...`) skip auth, because that trust is meant for the agent's own scripts. Some tricks instead run another trick's handler script directly with a hand-built `TRICK_*` environment, which breaks as soon as that trick renames or removes the handler. Do not build on either without a recorded reason: Claude Connector's `messages` uses the local route on purpose, see [ADR 0001](adr/0001-claude-connector-local-http-no-grants.md). [CODE]
+- **From the GUI:** the GUI's bearer token is the user's session token, not one scoped to the trick, so a same-origin call to another trick's `_api` would probably pass. Whether the SDK limits the path was not confirmed. [INF]
+- **Review:** the validator has no rule about a trick using its stored secret on behalf of other tricks. Whether the publish review (which runs off the Pana server) flags it is unknown. [CODE for the validator; review NONE]
+
 ## 6. Secrets, scheduling, network, sandbox
 
 | Topic | What is true |
@@ -366,3 +377,4 @@ Confirm these on a real Pana before building on them:
 3. The GUI SDK internals (`trick.v3.js`): confirm the query/event URL mapping and the shape of the returned object.
 4. OS-level network and sandbox limits were not tested.
 5. Whether a guest's event also wakes the host's Pana (token cost on the host).
+6. Whether the GUI SDK lets a trick's GUI call another trick's `_api`, and whether the publish review flags a trick that uses its stored secret for other tricks ([Calling another trick](#calling-another-trick)).

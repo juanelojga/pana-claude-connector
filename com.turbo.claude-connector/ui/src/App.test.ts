@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/svelte';
+import { cleanup, render, screen, within } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 import { createApi, type Api, type Day, type Key, type UsageStats } from './lib/api';
@@ -27,6 +27,7 @@ const stats: UsageStats = {
   last_30_days: { input: 15000, output: 7500, cache_read: 7500, cache_write: 0, total: 30500 },
   days,
   cost: { currency: 'USD', month_to_date: 30, last_month: 45.5, through: '2026-12-20' },
+  calls: [{ trick_id: '<i>com.you.app</i>', calls: 3, input: 1200, output: 300, errors: 1 }],
 };
 
 // PanaTabs (not loaded in tests) reports a tab change as pana-change on the tabs element.
@@ -89,6 +90,12 @@ describe('App', () => {
     expect(
       screen.getByRole('table', { name: 'Tokens per day, last 7 days', hidden: true }),
     ).toBeTruthy();
+    expect(
+      screen.getByRole('table', { name: 'Calls by trick, last 30 days', hidden: true }),
+    ).toBeTruthy();
+    expect(screen.getByText('<i>com.you.app</i>')).toBeTruthy(); // as text, never markup
+    const calls = screen.getByRole('table', { name: 'Calls by trick, last 30 days', hidden: true });
+    expect(within(calls).getByText('1,500')).toBeTruthy();
   });
 
   it('asks for an admin key before showing usage', async () => {
@@ -96,6 +103,7 @@ describe('App', () => {
     openUsage(container);
     expect(await screen.findByText('Connect your usage')).toBeTruthy();
     expect(screen.getByLabelText('Admin API key')).toBeTruthy();
+    expect(screen.getByText('<i>com.you.app</i>')).toBeTruthy(); // calls show without one too
   });
 
   it('has a tab for each section', async () => {

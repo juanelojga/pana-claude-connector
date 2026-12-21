@@ -11,7 +11,11 @@
     "key_tested": { "schema": { "key_id": "string" }, "handler": "scripts/run.sh" },
     "admin_key_saved": { "schema": { "key": "string" }, "handler": "scripts/run.sh" },
     "admin_key_deleted": { "schema": {}, "handler": "scripts/run.sh" },
-    "usage_synced": { "schema": {}, "handler": "scripts/run.sh" }
+    "usage_synced": { "schema": {}, "handler": "scripts/run.sh" },
+    "messages": {
+      "schema": { "trick_id": "string", "model": "string" },
+      "handler": "scripts/run.sh"
+    }
   },
   "queries": {
     "overview": { "params": {}, "handler": "scripts/run.sh", "returns": "object" },
@@ -20,6 +24,7 @@
       "params": { "tz_offset": "string" },
       "handler": "scripts/run.sh",
       "returns": "object"
-    }
+    },
+    "list_models": { "params": {}, "handler": "scripts/run.sh", "returns": "object" }
   }
 }
