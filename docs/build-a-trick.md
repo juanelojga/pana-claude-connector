@@ -41,8 +41,8 @@ A small trick (about three handlers and one screen) skips steps 2 and 3. For a b
 ## 0. Prerequisites (once)
 
 ```bash
-git clone --recurse-submodules git@github.com:juanelojga/pana-system-design.git
-cd pana-system-design
+git clone --recurse-submodules git@github.com:juanelojga/pana-claude-connector.git
+cd pana-claude-connector
 npm install
 ```
 

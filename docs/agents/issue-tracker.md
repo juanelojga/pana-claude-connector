@@ -2,7 +2,7 @@
 
 <!-- Adapted from mattpocock/skills `setup-matt-pocock-skills/issue-tracker-github.md` @ 1fffdf0 (MIT). -->
 
-Specs and tickets for this repo live as GitHub issues on `juanelojga/pana-system-design`. Use the `gh` CLI for all operations.
+Specs and tickets for this repo live as GitHub issues on `juanelojga/pana-claude-connector`. Use the `gh` CLI for all operations.
 
 ## Conventions
 
