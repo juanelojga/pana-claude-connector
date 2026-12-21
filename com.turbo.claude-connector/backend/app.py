@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 
 from pana_trick import Fail, Result, Trick
 
@@ -57,8 +57,8 @@ REQUEST_TIMEOUT: Final = 8  # seconds per report page, so the last page still en
 TOKEN_FIELDS: Final = ("input", "output", "cache_read", "cache_write")
 MAX_TZ_OFFSET: Final = 14 * 60  # minutes; UTC+14 is the furthest zone
 MODELS_MAX_AGE: Final = 7 * DAY  # a key's model list older than this is fetched again
-REFRESH_TIMEOUT: Final = 4  # seconds for a model-list refresh inside messages
-MESSAGE_TIMEOUT: Final = 22  # seconds for the Claude call, so messages ends inside 30 s
+REFRESH_TIMEOUT: Final = 4  # seconds a model-list refresh may take inside messages
+MESSAGES_BUDGET: Final = 24  # seconds messages may spend on Anthropic in all; handlers die at 30 s
 DEFAULT_MAX_TOKENS: Final = 1024
 CALLS_KEPT_DAYS: Final = 90
 
@@ -162,7 +162,7 @@ def public(k: Key) -> Key:
 
 
 def api(
-    method: str, path: str, key: str, body: object = None, timeout: int = 120
+    method: str, path: str, key: str, body: object = None, timeout: float = 120
 ) -> tuple[int, JSON]:
     """One Anthropic API call: (HTTP status, decoded body). Status 0 is a network error."""
     base = trick.env.get("CC_API_BASE") or DEFAULT_API
@@ -376,18 +376,24 @@ def key_deleted() -> Result:
     return None
 
 
-def refresh_models(key_id: object, timeout: int = 30) -> str | None:
+def refresh_models(key_id: object, seconds: float = 25) -> str | None:
     """GET /v1/models with the key, and store the models it can call, so new models appear and
-    retired ones drop out. Returns the error, or None. The calls run without the lock; the result
-    goes into the store as it is by then, so changes made meanwhile survive."""
+    retired ones drop out. Gives up after `seconds`, keeping the old list. Returns the error, or
+    None. The calls run without the lock; the result goes into the store as it is by then, so
+    changes made meanwhile survive."""
     k = find(load(), key_id)
     if not k:
         raise Fail("Unknown key")
+    deadline = time.monotonic() + seconds
     models: list[dict[str, str]] = []
     after: str | None = None
     while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            status, reply = 0, {"error": {"message": "Timed out reading the model list"}}
+            break
         query = "/models?limit=1000" + (f"&after_id={after}" if after else "")
-        status, reply = api("GET", query, k["key"], timeout=timeout)
+        status, reply = api("GET", query, k["key"], timeout=left)
         if status != HTTPStatus.OK:
             break
         models += [
@@ -401,9 +407,11 @@ def refresh_models(key_id: object, timeout: int = 30) -> str | None:
     with store() as data:
         current = find(data, key_id)
         if current:  # None: deleted meanwhile, nothing to record
-            last_test: dict[str, Any] = {"ok": ok, "at": int(time.time())}
+            now = int(time.time())
+            last_test: dict[str, Any] = {"ok": ok, "at": now}
             if ok:
                 current["models"] = models
+                current["models_at"] = now  # when the list was last fetched, not just tried
             else:
                 last_test["error"] = message
             current["last_test"] = last_test
@@ -411,8 +419,21 @@ def refresh_models(key_id: object, timeout: int = 30) -> str | None:
 
 
 def models_stale(k: Key) -> bool:
+    """Over a week since the list was last tried. A failed try counts too, so a revoked key isn't
+    retried on every call."""
     at = (k.get("last_test") or {}).get("at")
     return at is None or int(time.time()) - at > MODELS_MAX_AGE
+
+
+def try_refresh(key_id: str, seconds: float) -> None:
+    """Refresh a key's model list on the way through messages: a failure here never hides the
+    caller's own result."""
+    try:
+        error = refresh_models(key_id, seconds)
+    except Fail as e:  # the key was deleted meanwhile
+        error = str(e)
+    if error:
+        trick.log(f"messages: model list refresh for key {key_id} failed: {error}")
 
 
 def chosen_key(data: Store, key_id: JSON, model: str) -> Key:
@@ -430,7 +451,7 @@ def chosen_key(data: Store, key_id: JSON, model: str) -> Key:
     return next(listing, keys[0])
 
 
-def conversation(value: JSON) -> list[JSON]:
+def message_list(value: JSON) -> list[JSON]:
     """The Messages API `messages`: a list as is, or a plain string as one user message."""
     if value in (None, "", []):
         raise Fail("messages is required")
@@ -441,20 +462,29 @@ def conversation(value: JSON) -> list[JSON]:
     return value
 
 
-def log_call(trick_id: str, model: str, key_id: str, usage: JSON, ok: bool) -> None:
+class Call(NamedTuple):
+    """One messages call, as the calls table keeps it."""
+
+    trick_id: str
+    model: str
+    key_id: str
+    tokens: dict[str, int]  # {"input", "output"}
+    ok: bool
+
+
+def log_call(call: Call) -> None:
     now = int(time.time())
-    usage = usage if isinstance(usage, dict) else {}
     with trick.db() as conn:
         conn.execute(
             "INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 now,
-                trick_id,
-                model,
-                key_id,
-                usage.get("input_tokens", 0),
-                usage.get("output_tokens", 0),
-                int(ok),
+                call.trick_id,
+                call.model,
+                call.key_id,
+                call.tokens["input"],
+                call.tokens["output"],
+                int(call.ok),
             ),
         )
         conn.execute("DELETE FROM calls WHERE ts < ?", (now - CALLS_KEPT_DAYS * DAY,))
@@ -599,51 +629,62 @@ def messages() -> Result:
     model, or a list over a week old, fetches the key's model list again."""
     if trick.env.get("TRICK_CALLER_ROLE") == "guest":
         raise Fail("Guests can't call Claude with the owner's keys.")
+    deadline = time.monotonic() + MESSAGES_BUDGET
     trick_id, model = text("trick_id"), text("model")
     if not trick_id:
         raise Fail("trick_id is required")
     if not model:
         raise Fail("model is required")
     k = chosen_key(load(), field("key_id"), model)
-    body: dict[str, Any] = {"model": model, "messages": conversation(field("messages"))}
+    body: dict[str, Any] = {"model": model, "messages": message_list(field("messages"))}
     max_tokens = field("max_tokens", DEFAULT_MAX_TOKENS)
     if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1:
         raise Fail("max_tokens must be a positive integer")
     body["max_tokens"] = max_tokens
-    system = field("system")
-    if isinstance(system, str) and system:
+    system = field("system", "")
+    if not isinstance(system, str):
+        raise Fail("system must be a string")
+    if system:
         body["system"] = system
-    if models_stale(k):
-        refresh_models(k["id"], timeout=REFRESH_TIMEOUT)
-    status, reply = api("POST", "/messages", k["key"], body, timeout=MESSAGE_TIMEOUT)
+    refreshed = models_stale(k)
+    if refreshed:
+        try_refresh(k["id"], REFRESH_TIMEOUT)
+    status, reply = api(
+        "POST", "/messages", k["key"], body, timeout=max(deadline - time.monotonic(), 1)
+    )
     ok = status == HTTPStatus.OK
-    log_call(trick_id, model, k["id"], reply.get("usage") if ok else None, ok)
+    usage = reply.get("usage") if ok and isinstance(reply.get("usage"), dict) else {}
+    tokens_used = {"input": usage.get("input_tokens", 0), "output": usage.get("output_tokens", 0)}
+    log_call(Call(trick_id, model, k["id"], tokens_used, ok))
     if not ok:
+        trick.log(f"messages: {trick_id} {model} key {k['id']}: HTTP {status} {reply}")
         error = reply.get("error") if isinstance(reply, dict) else None
-        if status == HTTPStatus.NOT_FOUND and isinstance(error, dict):
-            refresh_models(k["id"], timeout=REFRESH_TIMEOUT)  # the model may have been retired
+        unknown_model = isinstance(error, dict) and error.get("type") == "not_found_error"
+        left = deadline - time.monotonic()
+        if status == HTTPStatus.NOT_FOUND and unknown_model and not refreshed and left > 1:
+            try_refresh(k["id"], min(REFRESH_TIMEOUT, left))  # the model may have been retired
         raise Fail(error_message(status, reply))
-    usage = reply.get("usage") or {}
     return {
         "text": "".join(
             b.get("text", "") for b in reply.get("content") or [] if b.get("type") == "text"
         ),
         "model": reply.get("model", model),
         "stop_reason": reply.get("stop_reason"),
-        "usage": {"input": usage.get("input_tokens", 0), "output": usage.get("output_tokens", 0)},
+        "usage": tokens_used,
     }
 
 
 @trick.handler("list_models")
 def list_models() -> Result:
-    """Every model the tested keys can call, newest first as Anthropic lists them, with the keys
-    that list each. Reads the stored lists only: it never calls Anthropic."""
+    """Every model the keys that last tested fine can call, newest first as Anthropic lists them,
+    with the keys that list each. Reads the stored lists only: it never calls Anthropic."""
     models: dict[str, dict[str, Any]] = {}
     fetched: list[int] = []
     for k in load()["keys"]:
-        if not k.get("models"):
-            continue
-        fetched.append(k["last_test"]["at"])
+        last_test = k.get("last_test") or {}
+        if not k.get("models") or not last_test.get("ok"):
+            continue  # untested, or its last test failed (a revoked key, say)
+        fetched.append(k.get("models_at") or last_test.get("at") or 0)
         for m in k["models"]:
             models.setdefault(m["id"], {**m, "key_ids": []})["key_ids"].append(k["id"])
     return {"models": list(models.values()), "fetched_at": min(fetched) if fetched else None}

@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/svelte';
+import { cleanup, render, screen, within } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 import { createApi, type Api, type Day, type Key, type UsageStats } from './lib/api';
@@ -94,7 +94,8 @@ describe('App', () => {
       screen.getByRole('table', { name: 'Calls by trick, last 30 days', hidden: true }),
     ).toBeTruthy();
     expect(screen.getByText('<i>com.you.app</i>')).toBeTruthy(); // as text, never markup
-    expect(screen.getByText('1,500', { selector: '#calls-title ~ * td' })).toBeTruthy();
+    const calls = screen.getByRole('table', { name: 'Calls by trick, last 30 days', hidden: true });
+    expect(within(calls).getByText('1,500')).toBeTruthy();
   });
 
   it('asks for an admin key before showing usage', async () => {

@@ -12,6 +12,7 @@ from unittest import mock
 
 from app import trick
 from fake_anthropic import ADMIN_KEY, GOOD_KEY, FakeAnthropic
+from pana_trick import Fail
 
 NOW = 1_797_867_000  # 2026-12-21 15:30 UTC
 
@@ -309,6 +310,7 @@ class ConnectorTest(unittest.TestCase):
             "messages must be a list of messages or a string": {"messages": 3},
             "max_tokens must be a positive integer": {"messages": "hi", "max_tokens": 0},
             "Unknown key": {"messages": "hi", "key_id": "nope"},
+            "system must be a string": {"messages": "hi", "system": ["x"]},
         }
         for error, payload in cases.items():
             with self.subTest(error):
@@ -357,6 +359,52 @@ class ConnectorTest(unittest.TestCase):
         with self.at_now(), mock.patch("app.refresh_models") as refresh:
             self.ask(messages="hi")
         refresh.assert_not_called()
+
+    def test_a_failed_refresh_keeps_the_last_good_list_time(self) -> None:
+        with mock.patch("app.time.time", return_value=NOW - 3600):
+            good = self.tested_key()
+            revoked = self.tested_key()
+        keys = self.data / "keys.json"
+        data = json.loads(keys.read_text())
+        data["keys"][1]["key"] = "sk-ant-revoked-000000"
+        keys.write_text(json.dumps(data))
+        with self.at_now():
+            self.assertFalse(self.call("key_tested", key_id=revoked)["ok"])
+        reply = self.call("list_models")
+        self.assertEqual(reply["models"][0]["key_ids"], [good])  # the revoked key drops out
+        self.assertEqual(reply["fetched_at"], NOW - 3600)
+
+    def test_a_stale_list_and_an_unknown_model_refresh_once(self) -> None:
+        self.tested_key()
+        keys = self.data / "keys.json"
+        data = json.loads(keys.read_text())
+        data["keys"][0]["last_test"]["at"] = NOW - 8 * 86400
+        keys.write_text(json.dumps(data))
+        with self.at_now(), mock.patch("app.refresh_models", return_value=None) as refresh:
+            self.assertFalse(self.ask(messages="hi", model="claude-gone")["ok"])
+        self.assertEqual(refresh.call_count, 1)
+
+    def test_a_key_deleted_during_the_call_keeps_the_real_error(self) -> None:
+        self.tested_key()
+        with mock.patch("app.refresh_models", side_effect=Fail("Unknown key")):
+            reply = self.ask(messages="hi", model="claude-gone")
+        self.assertEqual(reply, {"ok": False, "error": "model: claude-gone (HTTP 404)"})
+
+    def test_the_claude_call_gets_only_the_time_left(self) -> None:
+        self.tested_key()
+        clock = iter([0.0, 20.0])  # 20 s gone (a slow refresh, say) before the call
+        seen: list[float] = []
+
+        def fake_api(*_args: object, timeout: float = 0, **_kw: object) -> tuple[int, Any]:
+            seen.append(timeout)
+            return 200, {"content": [], "usage": {}}
+
+        with (
+            mock.patch("app.time.monotonic", lambda: next(clock, 20.0)),
+            mock.patch("app.api", side_effect=fake_api),
+        ):
+            self.assertTrue(self.ask(messages="hi")["ok"])
+        self.assertEqual(seen, [4.0])
 
     def test_calls_are_logged_per_trick_and_kept_90_days(self) -> None:
         self.tested_key()

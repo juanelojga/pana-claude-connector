@@ -89,7 +89,9 @@
 
 {#snippet trickCalls(calls: TrickCalls[])}
   <section class="stack" aria-labelledby="calls-title">
-    <h3 class="pana-section__title table-title" id="calls-title">Calls by trick, last 30 days</h3>
+    <h3 class="pana-section__title pana-section__title--flush" id="calls-title">
+      Calls by trick, last 30 days
+    </h3>
     {#if calls.length}
       <div class="pana-table-scroll">
         <table class="pana-table pana-table--compact" aria-labelledby="calls-title">
@@ -104,8 +106,8 @@
           <tbody>
             {#each calls as c (c.trick_id)}
               <tr>
-                <!-- Break only after a dot: com.turbo.<wbr>tugestion, never mid-word. -->
-                <td class="mono trick-id">
+                <!-- <wbr> after each dot, so a long id breaks there before mid-word. -->
+                <td class="mono">
                   {#each c.trick_id.split('.') as part, i (i)}{#if i}.<wbr />{/if}{part}{/each}
                 </td>
                 <td data-align="end">{count(c.calls)}</td>
