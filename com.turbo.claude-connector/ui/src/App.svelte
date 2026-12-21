@@ -5,8 +5,6 @@
   import { pana } from './lib/design';
   import Icon from './lib/Icon.svelte';
   import KeysPanel from './panels/KeysPanel.svelte';
-  import AccessPanel from './panels/AccessPanel.svelte';
-  import PlaygroundPanel from './panels/PlaygroundPanel.svelte';
   import UsagePanel from './panels/UsagePanel.svelte';
 
   let { api }: { api: Api } = $props();
@@ -21,14 +19,11 @@
 
   const TABS = [
     { value: 'keys', label: 'Keys' },
-    { value: 'access', label: 'Access' },
-    { value: 'play', label: 'Playground' },
     { value: 'usage', label: 'Usage' },
   ] as const;
   type Tab = (typeof TABS)[number]['value'];
   let tab = $state<Tab>('keys');
   // Plain values for child props: the build forbids the `{{` an inline expression compiles to.
-  const accessActive = $derived(tab === 'access');
   const usageActive = $derived(tab === 'usage');
 
   // PanaTabs owns selection, arrow keys and panel visibility; Svelte follows its pana-change.
@@ -110,12 +105,6 @@
   <!-- Panels stay mounted (PanaTabs toggles `hidden`); each loads its data when shown. -->
   <div id="pn-keys" role="tabpanel" aria-labelledby="tb-keys" class="panel">
     {#if store.status === 'ready'}<KeysPanel {api} {store} />{/if}
-  </div>
-  <div id="pn-access" role="tabpanel" aria-labelledby="tb-access" class="panel" hidden>
-    {#if store.status === 'ready'}<AccessPanel {api} {store} active={accessActive} />{/if}
-  </div>
-  <div id="pn-play" role="tabpanel" aria-labelledby="tb-play" class="panel" hidden>
-    {#if store.status === 'ready'}<PlaygroundPanel {api} {store} />{/if}
   </div>
   <div id="pn-usage" role="tabpanel" aria-labelledby="tb-usage" class="panel" hidden>
     <UsagePanel {api} active={usageActive} />

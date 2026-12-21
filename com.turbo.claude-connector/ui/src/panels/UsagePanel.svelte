@@ -60,9 +60,7 @@
     </div>
     <div class="pana-empty-state__text">
       <h2 class="pana-empty-state__title">No calls yet</h2>
-      <p class="pana-empty-state__description">
-        Calls from your tricks and the Playground show up here.
-      </p>
+      <p class="pana-empty-state__description">Calls your tricks made show up here.</p>
     </div>
   </div>
 {:else}

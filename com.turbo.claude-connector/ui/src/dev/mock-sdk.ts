@@ -3,17 +3,14 @@
 //
 // In the browser console:
 //   localStorage.mockMode = 'empty' | 'error' | 'slow' | ''   then reload
-//   mock.call('com.example.notes')   what another trick does when it calls Claude
 //   mock.reset()                     back to the seed data
 import type { QueryParams, TrickSdk } from '../lib/sdk';
-import type { Effort, Grantee, Key, UsageRow } from '../lib/api';
+import type { Key, UsageRow } from '../lib/api';
 
-const EFFORTS: Effort[] = ['low', 'medium', 'high', 'max'];
 const GOOD = 'sk-ant-';
 
-interface StoredKey extends Omit<Key, 'masked' | 'models'> {
+interface StoredKey extends Omit<Key, 'masked'> {
   key: string;
-  models: { id: string; name: string }[];
 }
 
 interface Db {
@@ -28,12 +25,6 @@ const MODELS = [
   { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5' },
 ];
 
-const TRICKS: Grantee[] = [
-  { id: 'com.example.notes', name: 'Notes', system: false },
-  { id: 'com.example.inbox#triage', name: 'Inbox: Triage', system: false },
-  { id: 'com.example.inbox#reply', name: 'Inbox: Reply drafts', system: false },
-];
-
 const KEY = 'mock-com.turbo.claude-connector';
 const seed = (): Db => ({
   next: 2,
@@ -44,8 +35,6 @@ const seed = (): Db => ({
       key: 'sk-ant-api03-mock-1234',
       models: MODELS,
       last_test: { ok: true, at: 1_765_000_000 },
-      assignments: { 'com.example.notes': ['claude-haiku-4-5'] },
-      efforts: {},
       created_at: 1_765_000_000,
     },
   ],
@@ -61,22 +50,8 @@ const seed = (): Db => ({
   ],
 });
 
-// Same rules as effort_levels() in backend/app.py.
-function effortLevels(model: string): Effort[] {
-  const m = /^claude-(opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?:-|$)/.exec(model);
-  if (!m || m[1] === 'haiku') return [];
-  const v = Number(m[2]) * 100 + Number(m[3] ?? 0);
-  if (v >= 406) return [...EFFORTS];
-  if (m[1] === 'opus' && v === 405) return ['low', 'medium', 'high'];
-  return [];
-}
-
 const mask = (k: string) => (k.length > 12 ? `${k.slice(0, 7)}…${k.slice(-4)}` : '…');
-const pub = ({ key, ...k }: StoredKey): Key => ({
-  ...k,
-  masked: mask(key),
-  models: k.models.map((m) => ({ ...m, effort: effortLevels(m.id) })),
-});
+const pub = ({ key, ...k }: StoredKey): Key => ({ ...k, masked: mask(key) });
 const find = (db: Db, id: unknown) => db.keys.find((k) => k.id === id);
 const fail = (error: string) => ({ ok: false, error });
 
@@ -87,7 +62,6 @@ const handlers: { query: Record<string, Handler>; event: Record<string, Handler>
   query: {
     overview: (db) => ({ ok: true, keys: db.keys.length, calls: db.usage.length }),
     list_keys: (db) => ({ ok: true, keys: db.keys.map(pub) }),
-    list_tricks: () => ({ ok: true, tricks: TRICKS }),
     usage: (db) => {
       const rows = new Map<string, UsageRow>();
       for (const u of [...db.usage].reverse()) {
@@ -121,8 +95,6 @@ const handlers: { query: Record<string, Handler>; event: Record<string, Handler>
         key: secret,
         models: [],
         last_test: null,
-        assignments: {},
-        efforts: {},
         created_at: Math.floor(Date.now() / 1000),
       };
       db.keys.push(k);
@@ -145,50 +117,6 @@ const handlers: { query: Record<string, Handler>; event: Record<string, Handler>
       k.models = MODELS;
       k.last_test = { ok: true, at };
       return { ok: true, models: MODELS };
-    },
-    assignment_set: (db, { key_id, trick_id, models, effort, remove }) => {
-      const k = find(db, key_id);
-      const grant = String(trick_id ?? '');
-      if (!k || !grant) return fail('key_id and trick_id required');
-      if (remove) {
-        delete k.assignments[grant];
-        delete k.efforts[grant];
-      } else {
-        if (Array.isArray(models)) k.assignments[grant] = models.map(String);
-        else if (!(grant in k.assignments)) return fail('models required for a new grant');
-        if (effort !== undefined) {
-          if (effort === '' || effort === 'default') delete k.efforts[grant];
-          else if (EFFORTS.includes(effort as Effort)) k.efforts[grant] = effort as Effort;
-          else return fail(`effort must be one of ${EFFORTS.join(', ')}`);
-        }
-      }
-      return { ok: true, assignments: k.assignments, efforts: k.efforts };
-    },
-    messages: (db, { trick_id, model, messages, key_id, effort }) => {
-      const grant = String(trick_id ?? '');
-      const m = String(model ?? '');
-      if (!grant || !m || !messages) return fail('trick_id, model and messages are required');
-      let k: StoredKey | undefined;
-      if (grant === 'playground') {
-        k = find(db, key_id);
-        if (!k) return fail('Pick a key');
-      } else {
-        const candidates = db.keys.filter((c) => grant in c.assignments);
-        if (!candidates.length) return fail(`Trick ${grant} has no Anthropic key assigned`);
-        k = candidates.find((c) => c.assignments[grant].includes(m));
-        if (!k) return fail(`Model ${m} is not allowed for ${grant}`);
-      }
-      let e = (effort as string | undefined) || undefined;
-      if (!e && grant !== 'playground') e = k.efforts[grant];
-      const applied = e && effortLevels(m).includes(e as Effort) ? e : null;
-      const usage = { input_tokens: 24, output_tokens: 18 };
-      db.usage.push({ trick_id: grant, model: m, key_id: k.id, ok: true, ...usage });
-      return {
-        ok: true,
-        text: 'Hello from the mock! The real reply comes from Anthropic.',
-        effort: applied,
-        response: { model: m, usage },
-      };
     },
     // pana:mock-event (npm run trick:add inserts event handlers above this line)
   },
@@ -224,18 +152,8 @@ export function Trick({ id }: { id: string }): TrickSdk {
     notify: async (message: string) => console.info('[mock notify]', message),
   };
 
-  // What another trick does when it calls Claude, followed by Pana's data-changed message.
   Object.assign(window, {
     mock: {
-      call: async (trickId: string, model = 'claude-haiku-4-5') => {
-        const out = await sdk.sendEvent('messages', {
-          trick_id: trickId,
-          model,
-          messages: [{ role: 'user', content: 'hi' }],
-        });
-        window.postMessage({ type: 'mano-trick-data-changed', trick_id: id }, '*');
-        return out;
-      },
       reset: () => {
         localStorage.removeItem(KEY);
         window.postMessage({ type: 'mano-trick-data-changed', trick_id: id }, '*');

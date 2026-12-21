@@ -8,7 +8,6 @@ const sdk = { id: 'com.test', query: vi.fn(), sendEvent: vi.fn(), notify: vi.fn(
 const api = (listKeys: Api['listKeys']): Api => ({
   ...createApi(sdk),
   listKeys,
-  listTricks: vi.fn(async () => []),
   usage: vi.fn(async () => []),
 });
 
@@ -16,10 +15,8 @@ const key: Key = {
   id: 'k1',
   label: '<b>Personal</b>',
   masked: 'sk-ant-…1234',
-  models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6', effort: ['low'] }],
+  models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }],
   last_test: { ok: false, at: 1, error: 'Anthropic rejected this key (invalid x-api-key).' },
-  assignments: { 'com.x': [] },
-  efforts: {},
   created_at: 1,
 };
 
@@ -29,7 +26,7 @@ describe('App', () => {
   it('shows each key as text, masked, with its last test', async () => {
     render(App, { api: api(async () => [key]) });
     expect(await screen.findByText('<b>Personal</b>')).toBeTruthy();
-    expect(screen.getByText(/sk-ant-…1234 · 1/)).toBeTruthy();
+    expect(screen.getByText('sk-ant-…1234')).toBeTruthy();
     expect(screen.getByText('Anthropic rejected this key (invalid x-api-key).')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Test key' })).toBeTruthy();
   });
@@ -53,7 +50,6 @@ describe('App', () => {
 
   it('has a tab for each section', async () => {
     render(App, { api: api(async () => [key]) });
-    for (const name of ['Keys', 'Access', 'Playground', 'Usage'])
-      expect(screen.getByRole('tab', { name })).toBeTruthy();
+    for (const name of ['Keys', 'Usage']) expect(screen.getByRole('tab', { name })).toBeTruthy();
   });
 });

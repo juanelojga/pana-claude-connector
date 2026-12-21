@@ -15,8 +15,6 @@ const k = (id: string, label = id): Key => ({
   masked: 'sk-ant-…0000',
   models: [],
   last_test: null,
-  assignments: {},
-  efforts: {},
   created_at: null,
 });
 
