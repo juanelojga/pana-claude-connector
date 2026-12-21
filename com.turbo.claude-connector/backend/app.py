@@ -1,7 +1,8 @@
 """Handlers for com.turbo.claude-connector. See docs/backend.md for the contract.
 
-The user's own Anthropic API keys. Keys live in $TRICK_APP_SUPPORT/keys.json (mode 600) and are
-never returned raw. Calls logged by earlier versions stay in data.db and show on the Usage tab.
+The user's own Anthropic API keys, and their organization's usage. Keys, and the one Admin API
+key that reads usage, live in $TRICK_APP_SUPPORT/keys.json (mode 600) and are never returned raw.
+usage_synced copies Anthropic's usage and cost reports into data.db; usage_stats reads them.
 
 pana_trick.py is shared by every trick; do not edit it here.
 
@@ -15,10 +16,12 @@ import os
 import sqlite3
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Final
@@ -29,6 +32,11 @@ from pana_trick import Fail, Result, Trick
 MIGRATIONS = [
     "CREATE TABLE IF NOT EXISTS usage(ts INTEGER, key_id TEXT, trick_id TEXT, model TEXT,"
     " input_tokens INTEGER, output_tokens INTEGER, ok INTEGER)",
+    # The org's usage, as Anthropic reports it: tokens per UTC hour, cost in cents per UTC day.
+    "DROP TABLE IF EXISTS usage;"
+    " CREATE TABLE usage_hours(hour INTEGER PRIMARY KEY, input INTEGER NOT NULL,"
+    " output INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL);"
+    " CREATE TABLE cost_days(day TEXT PRIMARY KEY, cents REAL NOT NULL);",
 ]
 
 trick = Trick(MIGRATIONS)
@@ -36,10 +44,17 @@ trick = Trick(MIGRATIONS)
 TRICK_ID: Final = "com.turbo.claude-connector"
 DEFAULT_API: Final = "https://api.anthropic.com/v1"
 MASK_MIN_LENGTH: Final = 12  # shorter keys show only "…"
+HOUR: Final = 3600
+DAY: Final = 86400
+HISTORY_DAYS: Final = 31  # how far back the first sync reaches
+RESYNC_HOURS: Final = 48  # Anthropic can revise recent hours, so every sync reads them again
+SYNC_BUDGET: Final = 20  # seconds a sync spends paging before it stops; handlers die at 30 s
+MAX_TZ_OFFSET: Final = 14 * 60  # minutes; UTC+14 is the furthest zone
 
 type JSON = Any  # a decoded JSON value: callers check its shape
 type Key = dict[str, Any]
-type Store = dict[str, list[Key]]
+type Row = tuple[Any, ...]
+type Store = dict[str, Any]  # {"keys": [Key, ...], "admin"?: {key, created_at, last_sync}}
 
 
 # Input ------------------------------------------------------------------------
@@ -178,24 +193,119 @@ def error_message(status: int, reply: JSON) -> str:
 # Usage ------------------------------------------------------------------------
 
 
-def import_legacy_usage() -> None:
-    """Versions up to 0.2 logged calls to usage.db: copy them in once, then set the file aside."""
-    old = trick.data_dir / "usage.db"
-    if not old.is_file():
-        return
-    legacy = sqlite3.connect(old)
-    try:
-        rows = legacy.execute(
-            "SELECT ts, key_id, trick_id, model, input_tokens, output_tokens, ok FROM usage"
-        ).fetchall()
-    except sqlite3.OperationalError:
-        rows = []
-        trick.log("usage.db has no usage table; nothing to import")
-    finally:
-        legacy.close()
-    with trick.db() as conn:
-        conn.executemany("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
-    old.rename(old.with_name("usage.db.imported"))
+class SyncError(Exception):
+    """Anthropic refused or failed a usage read: the message is for the person."""
+
+
+def admin_error(status: int, reply: JSON) -> str:
+    if status == HTTPStatus.UNAUTHORIZED:
+        return "Anthropic rejected this admin key."
+    if status == HTTPStatus.FORBIDDEN:
+        return "This key can't read usage: use an Admin API key (sk-ant-admin…)."
+    return error_message(status, reply)
+
+
+def rfc3339(ts: int) -> str:
+    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def epoch(text: str) -> int:
+    return int(datetime.fromisoformat(text).timestamp())
+
+
+def iso_day(ts: int) -> str:
+    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d")
+
+
+def month_start(ts: int, months_back: int = 0) -> int:
+    """The first second of the UTC month `months_back` before the one holding ts."""
+    d = datetime.fromtimestamp(ts, UTC)
+    index = d.year * 12 + d.month - 1 - months_back
+    return int(datetime(index // 12, index % 12 + 1, 1, tzinfo=UTC).timestamp())
+
+
+def usage_path(start: int, end: int, page: str | None) -> str:
+    query = {"starting_at": rfc3339(start), "ending_at": rfc3339(end), "bucket_width": "1h"}
+    query["limit"] = "168"
+    if page:
+        query["page"] = page
+    return "/organizations/usage_report/messages?" + urllib.parse.urlencode(query)
+
+
+def cost_path(start: int, end: int, page: str | None) -> str:
+    query = {"starting_at": rfc3339(start), "ending_at": rfc3339(end), "limit": "31"}
+    if page:
+        query["page"] = page
+    return "/organizations/cost_report?" + urllib.parse.urlencode(query)
+
+
+def pages(path: Callable[[str | None], str], key: str, deadline: float) -> Iterator[list[JSON]]:
+    """Each page's buckets, oldest first, until the last page or the deadline."""
+    page: str | None = None
+    while True:
+        status, reply = api("GET", path(page), key, timeout=15)
+        if status != HTTPStatus.OK:
+            raise SyncError(admin_error(status, reply))
+        yield reply.get("data") or []
+        page = reply.get("next_page")
+        if not reply.get("has_more") or not page or time.monotonic() > deadline:
+            return
+
+
+def read_usage(key: str, start: int, end: int, deadline: float) -> tuple[list[Row], bool]:
+    """(hour, input, output, cache_read, cache_write) per hour bucket, and whether every page
+    was read. Empty buckets come back too, as zeros, so revised hours are overwritten."""
+    rows: list[Row] = []
+    complete = True
+    for buckets in pages(lambda page: usage_path(start, end, page), key, deadline):
+        for b in buckets:
+            results = b.get("results") or []
+            cache = [r.get("cache_creation") or {} for r in results]
+            rows.append(
+                (
+                    epoch(b["starting_at"]),
+                    sum(r.get("uncached_input_tokens", 0) for r in results),
+                    sum(r.get("output_tokens", 0) for r in results),
+                    sum(r.get("cache_read_input_tokens", 0) for r in results),
+                    sum(
+                        c.get("ephemeral_5m_input_tokens", 0)
+                        + c.get("ephemeral_1h_input_tokens", 0)
+                        for c in cache
+                    ),
+                )
+            )
+        if time.monotonic() > deadline:
+            complete = False
+    return rows, complete
+
+
+def read_cost(key: str, start: int, end: int, deadline: float) -> list[Row]:
+    """(day, cents) per UTC day. Amounts are decimal strings in cents."""
+    rows: list[Row] = []
+    for buckets in pages(lambda page: cost_path(start, end, page), key, deadline):
+        for b in buckets:
+            cents = sum(float(r.get("amount") or 0) for r in b.get("results") or [])
+            rows.append((iso_day(epoch(b["starting_at"])), cents))
+    return rows
+
+
+def record_sync(at: int, error: str | None) -> None:
+    with store() as data:
+        if "admin" in data:  # None: deleted meanwhile
+            data["admin"]["last_sync"] = (
+                {"ok": True, "at": at} if error is None else {"ok": False, "at": at, "error": error}
+            )
+
+
+def tokens(row: sqlite3.Row | None) -> dict[str, int]:
+    names = ("input", "output", "cache_read", "cache_write")
+    counts = {n: (row[n] or 0) if row else 0 for n in names}
+    return {**counts, "total": sum(counts.values())}
+
+
+def total(days: list[dict[str, Any]]) -> dict[str, int]:
+    names = ("input", "output", "cache_read", "cache_write", "total")
+    return {n: sum(d[n] for d in days) for n in names}
 
 
 # Handlers ---------------------------------------------------------------------
@@ -205,10 +315,9 @@ def import_legacy_usage() -> None:
 # (`curl .../_api/queries/overview`). A convention, not a platform requirement (docs/testing.md §8).
 @trick.handler("overview")
 def overview() -> Result:
-    import_legacy_usage()
     with trick.db() as conn:
-        calls = conn.execute("SELECT COUNT(*) FROM usage").fetchone()[0]
-    return {"keys": len(load()["keys"]), "calls": calls}
+        hours = conn.execute("SELECT COUNT(*) FROM usage_hours").fetchone()[0]
+    return {"keys": len(load()["keys"]), "admin_key": "admin" in load(), "usage_hours": hours}
 
 
 @trick.handler("key_added")
@@ -281,29 +390,110 @@ def list_keys() -> Result:
     return {"keys": [public(k) for k in load()["keys"]]}
 
 
-@trick.handler("usage")
-def usage() -> Result:
-    import_legacy_usage()
+@trick.handler("admin_key_saved")
+def admin_key_saved() -> Result:
+    """Check the key can read usage (a one-hour report), then keep it. Replaces any earlier one."""
+    owner_only()
+    key = trick.payload("key").strip()
+    if not key:
+        raise Fail("Admin key is required")
+    now = int(time.time())
+    status, reply = api("GET", usage_path(now - 2 * HOUR, now, None), key, timeout=20)
+    if status != HTTPStatus.OK:
+        raise Fail(admin_error(status, reply))
+    with store() as data:
+        data["admin"] = {"key": key, "created_at": now, "last_sync": None}
+    return {"admin_key": {"masked": mask(key)}}
+
+
+@trick.handler("admin_key_deleted")
+def admin_key_deleted() -> Result:
+    """Forget the admin key and the usage it synced: another org's key must not mix with it."""
+    owner_only()
+    with store() as data:
+        data.pop("admin", None)
+    with trick.db() as conn:
+        conn.execute("DELETE FROM usage_hours")
+        conn.execute("DELETE FROM cost_days")
+    return None
+
+
+@trick.handler("usage_synced")
+def usage_synced() -> Result:
+    """Copy Anthropic's hourly token usage and daily cost into data.db. The first sync reaches
+    back HISTORY_DAYS; later ones start RESYNC_HOURS before the newest stored hour. A sync that
+    runs out of time keeps what it read, and the next one carries on from there."""
+    owner_only()
+    admin = load().get("admin")
+    if not admin:
+        raise Fail("Add an Admin API key on the Usage tab first.")
+    key: str = admin["key"]
+    now = int(time.time())
+    deadline = time.monotonic() + SYNC_BUDGET
+    earliest = (now - HISTORY_DAYS * DAY) // HOUR * HOUR
+    with trick.db() as conn:
+        newest = conn.execute("SELECT MAX(hour) FROM usage_hours").fetchone()[0]
+    start = earliest if newest is None else max(earliest, newest - RESYNC_HOURS * HOUR)
+    try:
+        hours, complete = read_usage(key, start, now, deadline)
+        days = read_cost(key, month_start(now, months_back=1), now, deadline)
+    except SyncError as e:
+        record_sync(now, str(e))
+        raise Fail(str(e)) from None
+    with trick.db() as conn:
+        conn.executemany("INSERT OR REPLACE INTO usage_hours VALUES (?, ?, ?, ?, ?)", hours)
+        conn.executemany("INSERT OR REPLACE INTO cost_days VALUES (?, ?)", days)
+    record_sync(now, None)
+    return {"hours": len(hours), "days": len(days), "complete": complete}
+
+
+@trick.handler("usage_stats")
+def usage_stats() -> Result:
+    """Token totals for the local today, yesterday, 7 and 30 days, a 30-day daily series and
+    the cost this month and last. tz_offset is minutes east of UTC (UTC-5 is -300)."""
+    offset = trick.param("tz_offset", int, default=0)
+    if abs(offset) > MAX_TZ_OFFSET:
+        raise Fail("tz_offset must be minutes east of UTC, between -840 and 840.")
+    now = int(time.time())
+    shift = offset * 60
+    today = (now + shift) // DAY * DAY - shift  # the local midnight, as a UTC timestamp
+    first = today - 29 * DAY
     with trick.db() as conn:
         rows = conn.execute(
-            "SELECT trick_id, model, key_id, COUNT(*) AS calls, SUM(input_tokens) AS input,"
-            " SUM(output_tokens) AS output, SUM(1 - ok) AS errors"
-            " FROM usage GROUP BY trick_id, model, key_id ORDER BY MAX(ts) DESC"
+            "SELECT (hour + ?) / ? AS d, SUM(input) AS input, SUM(output) AS output,"
+            " SUM(cache_read) AS cache_read, SUM(cache_write) AS cache_write"
+            " FROM usage_hours WHERE hour >= ? GROUP BY d",
+            (shift, DAY, first),
         ).fetchall()
-    labels = {k["id"]: k["label"] for k in load()["keys"]}
+        through = conn.execute("SELECT MAX(hour) FROM usage_hours").fetchone()[0]
+        this_month, last_month = month_start(now), month_start(now, months_back=1)
+        cost = conn.execute(
+            "SELECT SUM(CASE WHEN day >= ? THEN cents END) AS mtd,"
+            " SUM(CASE WHEN day < ? THEN cents END) AS last, MAX(day) AS through"
+            " FROM cost_days WHERE day >= ?",
+            (iso_day(this_month), iso_day(this_month), iso_day(last_month)),
+        ).fetchone()
+    by_day = {r["d"]: tokens(r) for r in rows}
+    days = [
+        {"date": iso_day(day + shift), **by_day.get((day + shift) // DAY, tokens(None))}
+        for day in range(first, today + DAY, DAY)
+    ]
+    admin = load().get("admin")
     return {
-        "rows": [
-            {
-                "trick_id": r["trick_id"],
-                "model": r["model"],
-                "key": labels.get(r["key_id"], "(deleted)"),
-                "calls": r["calls"],
-                "input_tokens": r["input"] or 0,
-                "output_tokens": r["output"] or 0,
-                "errors": r["errors"] or 0,
-            }
-            for r in rows
-        ]
+        "admin_key": {"masked": mask(admin["key"])} if admin else None,
+        "last_sync": admin.get("last_sync") if admin else None,
+        "usage_through": through + HOUR if through is not None else None,
+        "today": days[-1],
+        "yesterday": days[-2],
+        "last_7_days": total(days[-7:]),
+        "last_30_days": total(days),
+        "days": days,
+        "cost": {
+            "currency": "USD",
+            "month_to_date": round((cost["mtd"] or 0) / 100, 2),
+            "last_month": round((cost["last"] or 0) / 100, 2),
+            "through": cost["through"],
+        },
     }
 
 

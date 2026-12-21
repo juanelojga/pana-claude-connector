@@ -83,3 +83,24 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: var(--pana-space-3);
+}
+
+.figure {
+  margin: 0;
+  font-size: var(--pana-font-size-title);
+  font-variant-numeric: tabular-nums;
+}
+
+.sync,
+.key-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pana-space-2);
+}

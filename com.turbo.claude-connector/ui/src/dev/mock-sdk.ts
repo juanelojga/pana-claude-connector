@@ -5,9 +5,10 @@
 //   localStorage.mockMode = 'empty' | 'error' | 'slow' | ''   then reload
 //   mock.reset()                     back to the seed data
 import type { QueryParams, TrickSdk } from '../lib/sdk';
-import type { Key, UsageRow } from '../lib/api';
+import type { Day, Key, Sync, Tokens } from '../lib/api';
 
 const GOOD = 'sk-ant-';
+const ADMIN = 'sk-ant-admin';
 
 interface StoredKey extends Omit<Key, 'masked'> {
   key: string;
@@ -16,7 +17,9 @@ interface StoredKey extends Omit<Key, 'masked'> {
 interface Db {
   next: number;
   keys: StoredKey[];
-  usage: (Omit<UsageRow, 'key' | 'calls' | 'errors'> & { key_id: string; ok: boolean })[];
+  admin: { key: string; last_sync: Sync | null } | null;
+  /** Whether usage_synced has run: until then there is no usage to show. */
+  synced: boolean;
 }
 
 const MODELS = [
@@ -38,17 +41,80 @@ const seed = (): Db => ({
       created_at: 1_765_000_000,
     },
   ],
-  usage: [
-    {
-      trick_id: 'com.example.notes',
-      model: 'claude-haiku-4-5',
-      key_id: 'k1',
-      input_tokens: 1200,
-      output_tokens: 340,
-      ok: true,
-    },
-  ],
+  admin: { key: 'sk-ant-admin01-mock-5678', last_sync: null },
+  synced: true,
 });
+
+const DAY = 86_400;
+const iso = (unix: number) => new Date(unix * 1000).toISOString().slice(0, 10);
+
+/** A believable day of usage that differs from day to day but is stable for a date. */
+function dayOf(date: string, part = 1): Day {
+  const seed = [...date].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 9973, 7);
+  const t = (base: number) => Math.round(base * (0.6 + (seed % 80) / 100) * part);
+  const tokens = {
+    input: t(42_000),
+    output: t(18_500),
+    cache_read: t(160_000),
+    cache_write: t(9_000),
+  };
+  return { date, ...tokens, total: Object.values(tokens).reduce((a, b) => a + b, 0) };
+}
+
+const zero = (date: string): Day => ({
+  date,
+  input: 0,
+  output: 0,
+  cache_read: 0,
+  cache_write: 0,
+  total: 0,
+});
+
+function sum(days: Day[]): Tokens {
+  const total = (k: keyof Tokens) => days.reduce((a, d) => a + d[k], 0);
+  return {
+    input: total('input'),
+    output: total('output'),
+    cache_read: total('cache_read'),
+    cache_write: total('cache_write'),
+    total: total('total'),
+  };
+}
+
+function usageStats(db: Db, tzOffset: string) {
+  const offset = Number(tzOffset || '0');
+  if (!Number.isInteger(offset)) return fail('tz_offset must be a whole number.');
+  if (Math.abs(offset) > 840)
+    return fail('tz_offset must be minutes east of UTC, between -840 and 840.');
+  const now = Math.floor(Date.now() / 1000);
+  const shift = offset * 60;
+  const today = Math.floor((now + shift) / DAY) * DAY - shift;
+  const hasData = Boolean(db.admin && db.synced);
+  const days: Day[] = [];
+  for (let day = today - 29 * DAY; day <= today; day += DAY) {
+    const date = iso(day + shift);
+    const part = day === today ? ((now - today) / DAY) * 0.8 : 1; // today so far, ~30 min late
+    days.push(hasData ? dayOf(date, part) : zero(date));
+  }
+  const dayOfMonth = Number(iso(now).slice(8, 10));
+  return {
+    ok: true,
+    admin_key: db.admin ? { masked: mask(db.admin.key) } : null,
+    last_sync: db.admin?.last_sync ?? null,
+    usage_through: hasData ? Math.floor(now / 3600) * 3600 - 3600 : null,
+    today: days[29],
+    yesterday: days[28],
+    last_7_days: sum(days.slice(-7)),
+    last_30_days: sum(days),
+    days,
+    cost: {
+      currency: 'USD',
+      month_to_date: hasData ? Math.round((dayOfMonth - 1) * 412.37) / 100 : 0,
+      last_month: hasData ? 131.94 : 0,
+      through: hasData ? iso(now - DAY) : null,
+    },
+  };
+}
 
 const mask = (k: string) => (k.length > 12 ? `${k.slice(0, 7)}…${k.slice(-4)}` : '…');
 const pub = ({ key, ...k }: StoredKey): Key => ({ ...k, masked: mask(key) });
@@ -60,29 +126,14 @@ type Handler = (db: Db, input: Record<string, unknown>) => unknown;
 // Mirror manifest.json: one function per query and event.
 const handlers: { query: Record<string, Handler>; event: Record<string, Handler> } = {
   query: {
-    overview: (db) => ({ ok: true, keys: db.keys.length, calls: db.usage.length }),
+    overview: (db) => ({
+      ok: true,
+      keys: db.keys.length,
+      admin_key: Boolean(db.admin),
+      usage_hours: db.synced ? 744 : 0,
+    }),
     list_keys: (db) => ({ ok: true, keys: db.keys.map(pub) }),
-    usage: (db) => {
-      const rows = new Map<string, UsageRow>();
-      for (const u of [...db.usage].reverse()) {
-        const id = `${u.trick_id}|${u.model}|${u.key_id}`;
-        const row = rows.get(id) ?? {
-          trick_id: u.trick_id,
-          model: u.model,
-          key: find(db, u.key_id)?.label ?? '(deleted)',
-          calls: 0,
-          input_tokens: 0,
-          output_tokens: 0,
-          errors: 0,
-        };
-        row.calls++;
-        row.input_tokens += u.input_tokens;
-        row.output_tokens += u.output_tokens;
-        row.errors += u.ok ? 0 : 1;
-        rows.set(id, row);
-      }
-      return { ok: true, rows: [...rows.values()] };
-    },
+    usage_stats: (db, { tz_offset }) => usageStats(db, String(tz_offset ?? '0')),
     // pana:mock-query (npm run trick:add inserts query handlers above this line)
   },
   event: {
@@ -118,6 +169,27 @@ const handlers: { query: Record<string, Handler>; event: Record<string, Handler>
       k.last_test = { ok: true, at };
       return { ok: true, models: MODELS };
     },
+    // Keys that start with sk-ant-admin read usage; anything else is rejected, like a bad key.
+    admin_key_saved: (db, { key }) => {
+      const secret = String(key ?? '').trim();
+      if (!secret) return fail('Admin key is required');
+      if (!secret.startsWith(ADMIN)) return fail('Anthropic rejected this admin key.');
+      db.admin = { key: secret, last_sync: null };
+      db.synced = false;
+      return { ok: true, admin_key: { masked: mask(secret) } };
+    },
+    admin_key_deleted: (db) => {
+      db.admin = null;
+      db.synced = false;
+      return { ok: true };
+    },
+    usage_synced: (db) => {
+      if (!db.admin) return fail('Add an Admin API key on the Usage tab first.');
+      db.admin.last_sync = { ok: true, at: Math.floor(Date.now() / 1000) };
+      const hours = db.synced ? 49 : 744;
+      db.synced = true;
+      return { ok: true, hours, days: 50, complete: true };
+    },
     // pana:mock-event (npm run trick:add inserts event handlers above this line)
   },
 };
@@ -133,7 +205,7 @@ export function Trick({ id }: { id: string }): TrickSdk {
     if (mode === 'error') throw new Error('Request failed: 500');
     const fn = handlers[kind][name];
     if (!fn) throw new Error('Request failed: 404');
-    const db = mode === 'empty' ? { next: 1, keys: [], usage: [] } : read();
+    const db: Db = mode === 'empty' ? { next: 1, keys: [], admin: null, synced: false } : read();
     const out = fn(db, input);
     if (kind === 'event' && mode !== 'empty') write(db);
     return structuredClone(out);

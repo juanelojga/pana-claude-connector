@@ -2,7 +2,6 @@
 Anthropic API. Run with backend/ on the path: bash tests/run.sh."""
 
 import json
-import sqlite3
 import stat
 import tempfile
 import unittest
@@ -11,7 +10,9 @@ from typing import Any
 from unittest import mock
 
 from app import trick
-from fake_anthropic import GOOD_KEY, FakeAnthropic
+from fake_anthropic import ADMIN_KEY, GOOD_KEY, FakeAnthropic
+
+NOW = 1_797_867_000  # 2026-12-21 15:30 UTC
 
 
 class ConnectorTest(unittest.TestCase):
@@ -105,26 +106,140 @@ class ConnectorTest(unittest.TestCase):
 
     # Usage --------------------------------------------------------------------
 
-    def test_legacy_usage_db_is_imported_once(self) -> None:
-        legacy = sqlite3.connect(self.data / "usage.db")
-        legacy.execute(
-            "CREATE TABLE usage (ts INTEGER, key_id TEXT, trick_id TEXT, model TEXT,"
-            " input_tokens INTEGER, output_tokens INTEGER, ok INTEGER)"
+    def at_now(self) -> "mock._patch[Any]":
+        """Freeze the clock at NOW, 2026-12-21 15:30 UTC."""
+        return mock.patch("app.time.time", return_value=NOW)
+
+    def add_admin(self) -> None:
+        reply = self.call("admin_key_saved", key=f" {ADMIN_KEY} ")
+        self.assertEqual(reply, {"ok": True, "admin_key": {"masked": "sk-ant-…0000"}})
+
+    def stats(self, tz_offset: str = "0") -> dict[str, Any]:
+        with self.at_now():
+            return trick.call(
+                "usage_stats", app_support=self.data, params={"tz_offset": tz_offset}, env=self.env
+            )
+
+    def test_admin_key_is_checked_masked_and_stored_private(self) -> None:
+        self.add_admin()
+        self.assertNotIn(ADMIN_KEY, json.dumps(self.stats()))
+        keys = self.data / "keys.json"
+        self.assertEqual(json.loads(keys.read_text())["admin"]["key"], ADMIN_KEY)
+        self.assertEqual(stat.S_IMODE(keys.stat().st_mode), 0o600)
+        self.assertEqual(self.stats()["admin_key"], {"masked": "sk-ant-…0000"})
+
+    def test_admin_key_must_read_usage(self) -> None:
+        self.assertEqual(
+            self.call("admin_key_saved", key=GOOD_KEY),
+            {"ok": False, "error": "Anthropic rejected this admin key."},
         )
-        legacy.execute("INSERT INTO usage VALUES (1, 'k', 'com.x', 'm', 5, 7, 0)")
-        legacy.commit()
-        legacy.close()
-        self.assertEqual(self.call("overview"), {"ok": True, "keys": 0, "calls": 1})
-        (row,) = self.call("usage")["rows"]
-        self.assertEqual((row["key"], row["errors"], row["output_tokens"]), ("(deleted)", 1, 7))
-        self.assertFalse((self.data / "usage.db").exists())
+        self.assertEqual(
+            self.call("admin_key_saved", key=" "), {"ok": False, "error": "Admin key is required"}
+        )
+        self.assertIsNone(self.stats()["admin_key"])
+
+    def test_sync_needs_an_admin_key(self) -> None:
+        self.assertEqual(
+            self.call("usage_synced"),
+            {"ok": False, "error": "Add an Admin API key on the Usage tab first."},
+        )
+
+    def test_first_sync_reads_31_days_of_hours_and_two_months_of_cost(self) -> None:
+        self.add_admin()
+        with self.at_now():
+            reply = self.call("usage_synced")
+        self.assertEqual(reply, {"ok": True, "hours": 31 * 24, "days": 50, "complete": True})
+        stats = self.stats()
+        self.assertEqual(stats["last_sync"], {"ok": True, "at": NOW})
+        self.assertEqual(stats["usage_through"], NOW - 30 * 60)  # 15:00, the last whole hour
+
+    def test_stats_for_the_local_day(self) -> None:
+        self.add_admin()
+        with self.at_now():
+            self.call("usage_synced")
+        utc = self.stats()
+        hour = {"input": 100, "output": 50, "cache_read": 10, "cache_write": 5, "total": 165}
+        self.assertEqual(
+            utc["today"], {"date": "2026-12-21", **{k: v * 15 for k, v in hour.items()}}
+        )
+        self.assertEqual(utc["yesterday"]["total"], 165 * 24)
+        self.assertEqual(utc["last_7_days"]["input"], 100 * (6 * 24 + 15))
+        self.assertEqual(len(utc["days"]), 30)
+        self.assertEqual(utc["days"][0]["date"], "2026-11-22")
+        self.assertEqual(
+            utc["cost"],
+            {"currency": "USD", "month_to_date": 30.0, "last_month": 45.0, "through": "2026-12-20"},
+        )
+        # UTC-5: it is 10:30 on the 21st, so today started at 05:00 UTC.
+        self.assertEqual(self.stats("-300")["today"]["input"], 100 * 10)
+
+    def test_stats_refuse_a_bad_offset(self) -> None:
+        self.assertFalse(self.stats("abc")["ok"])
+        self.assertEqual(
+            self.stats("900")["error"],
+            "tz_offset must be minutes east of UTC, between -840 and 840.",
+        )
+
+    def test_empty_stats(self) -> None:
+        stats = self.stats()
+        self.assertIsNone(stats["last_sync"])
+        self.assertIsNone(stats["usage_through"])
+        self.assertEqual(stats["last_30_days"]["total"], 0)
+        self.assertEqual(stats["cost"]["month_to_date"], 0)
+
+    def test_a_sync_out_of_time_resumes_from_what_it_kept(self) -> None:
+        self.add_admin()
+        with self.at_now(), mock.patch("app.SYNC_BUDGET", 0):
+            reply = self.call("usage_synced")
+        self.assertEqual((reply["hours"], reply["complete"]), (168, False))
+        with self.at_now():
+            reply = self.call("usage_synced")
+        # From 48 hours before the newest stored hour, up to now.
+        self.assertEqual((reply["hours"], reply["complete"]), (31 * 24 - 168 + 48 + 1, True))
+
+    def test_failed_sync_is_recorded(self) -> None:
+        self.add_admin()
+        keys = self.data / "keys.json"
+        data = json.loads(keys.read_text())
+        data["admin"]["key"] = "sk-ant-admin01-revoked"
+        keys.write_text(json.dumps(data))
+        refused = {"ok": False, "error": "Anthropic rejected this admin key."}
+        with self.at_now():
+            self.assertEqual(self.call("usage_synced"), refused)
+        self.assertEqual(
+            self.stats()["last_sync"], {"ok": False, "at": NOW, "error": refused["error"]}
+        )
+
+    def test_deleting_the_admin_key_forgets_its_usage(self) -> None:
+        self.add_admin()
+        with self.at_now():
+            self.call("usage_synced")
+        self.assertEqual(self.call("admin_key_deleted"), {"ok": True})
+        stats = self.stats()
+        self.assertIsNone(stats["admin_key"])
+        self.assertEqual((stats["last_30_days"]["total"], stats["cost"]["last_month"]), (0, 0))
+
+    def test_guests_cannot_manage_or_sync_usage(self) -> None:
+        self.add_admin()
+        self.env["TRICK_CALLER_ROLE"] = "guest"
+        refused = {"ok": False, "error": "Only the owner can manage Anthropic keys."}
+        self.assertEqual(self.call("admin_key_saved", key=ADMIN_KEY), refused)
+        self.assertEqual(self.call("admin_key_deleted"), refused)
+        self.assertEqual(self.call("usage_synced"), refused)
+        self.assertTrue(self.stats()["ok"])
+
+    def test_overview(self) -> None:
+        self.add_admin()
+        self.assertEqual(
+            self.call("overview"), {"ok": True, "keys": 0, "admin_key": True, "usage_hours": 0}
+        )
 
     def test_crash_becomes_ok_false(self) -> None:
         with (
             mock.patch.object(trick, "db", side_effect=RuntimeError("disk full")),
             mock.patch("sys.stderr"),
         ):
-            reply = self.call("usage")
+            reply = self.call("overview")
         self.assertFalse(reply["ok"])
 
 

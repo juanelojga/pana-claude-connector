@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from fake_anthropic import GOOD_KEY, FakeAnthropic
+from fake_anthropic import ADMIN_KEY, GOOD_KEY, FakeAnthropic
 
 ROOT = Path(__file__).resolve().parents[2]
 RUN = ROOT / "scripts" / "run.sh"
@@ -49,7 +49,10 @@ class Handlers(unittest.TestCase):
         return reply
 
     def test_overview_counts(self) -> None:
-        self.assertEqual(self.run_handler("QUERY", "overview"), {"ok": True, "keys": 0, "calls": 0})
+        self.assertEqual(
+            self.run_handler("QUERY", "overview"),
+            {"ok": True, "keys": 0, "admin_key": False, "usage_hours": 0},
+        )
         self.run_handler("EVENT", "key_added", label="Personal", key=GOOD_KEY)
         self.assertEqual(self.run_handler("QUERY", "overview")["keys"], 1)
 
@@ -92,8 +95,35 @@ class Handlers(unittest.TestCase):
         self.assertEqual(key["label"], "Personal")
         self.assertNotIn(GOOD_KEY, json.dumps(key))
 
-    def test_usage_replies(self) -> None:
-        self.assertEqual(self.run_handler("QUERY", "usage"), {"ok": True, "rows": []})
+    def test_admin_key_saved_replies(self) -> None:
+        reply = self.run_handler("EVENT", "admin_key_saved", key=ADMIN_KEY)
+        self.assertEqual(reply, {"ok": True, "admin_key": {"masked": "sk-ant-…0000"}})
+        refused = self.run_handler("EVENT", "admin_key_saved", key=GOOD_KEY)
+        self.assertEqual(refused, {"ok": False, "error": "Anthropic rejected this admin key."})
+
+    def test_admin_key_deleted_replies(self) -> None:
+        self.run_handler("EVENT", "admin_key_saved", key=ADMIN_KEY)
+        self.assertEqual(self.run_handler("EVENT", "admin_key_deleted"), {"ok": True})
+        self.assertFalse(self.run_handler("QUERY", "overview")["admin_key"])
+
+    def test_usage_synced_replies(self) -> None:
+        missing = self.run_handler("EVENT", "usage_synced")
+        self.assertEqual(
+            missing, {"ok": False, "error": "Add an Admin API key on the Usage tab first."}
+        )
+        self.run_handler("EVENT", "admin_key_saved", key=ADMIN_KEY)
+        reply = self.run_handler("EVENT", "usage_synced")  # 31 days of hours, inside 30 s
+        self.assertEqual((reply["ok"], reply["hours"], reply["complete"]), (True, 31 * 24, True))
+
+    def test_usage_stats_replies(self) -> None:
+        self.run_handler("EVENT", "admin_key_saved", key=ADMIN_KEY)
+        self.run_handler("EVENT", "usage_synced")
+        reply = self.run_handler("QUERY", "usage_stats", tz_offset="-300")
+        self.assertEqual(len(reply["days"]), 30)
+        self.assertEqual(reply["yesterday"]["total"], 165 * 24)
+        self.assertEqual(reply["last_sync"]["ok"], True)
+        bad = self.run_handler("QUERY", "usage_stats", tz_offset="abc")
+        self.assertFalse(bad["ok"])
 
     # pana:tests (npm run trick:add inserts handler tests above this line)
 
