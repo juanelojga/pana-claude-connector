@@ -189,9 +189,11 @@ class ConnectorTest(unittest.TestCase):
 
     def test_a_sync_out_of_time_resumes_from_what_it_kept(self) -> None:
         self.add_admin()
-        with self.at_now(), mock.patch("app.SYNC_BUDGET", 0):
+        # Time for three report pages: both cost pages and one page of hours.
+        clock = iter([0.0, 0.0, 1.0, 2.0, 99.0])
+        with self.at_now(), mock.patch("app.time.monotonic", lambda: next(clock, 99.0)):
             reply = self.call("usage_synced")
-        self.assertEqual((reply["hours"], reply["complete"]), (168, False))
+        self.assertEqual((reply["hours"], reply["days"], reply["complete"]), (168, 50, False))
         with self.at_now():
             reply = self.call("usage_synced")
         # From 48 hours before the newest stored hour, up to now.
@@ -209,6 +211,19 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(
             self.stats()["last_sync"], {"ok": False, "at": NOW, "error": refused["error"]}
         )
+
+    def test_a_different_admin_key_starts_afresh(self) -> None:
+        self.add_admin()
+        with self.at_now():
+            self.call("usage_synced")
+        self.add_admin()  # the same key again keeps the usage
+        self.assertGreater(self.stats()["last_30_days"]["total"], 0)
+        keys = self.data / "keys.json"
+        data = json.loads(keys.read_text())
+        data["admin"]["key"] = "sk-ant-admin01-other-org"
+        keys.write_text(json.dumps(data))
+        self.add_admin()
+        self.assertEqual(self.stats()["last_30_days"]["total"], 0)
 
     def test_deleting_the_admin_key_forgets_its_usage(self) -> None:
         self.add_admin()

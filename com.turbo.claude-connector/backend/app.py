@@ -48,7 +48,9 @@ HOUR: Final = 3600
 DAY: Final = 86400
 HISTORY_DAYS: Final = 31  # how far back the first sync reaches
 RESYNC_HOURS: Final = 48  # Anthropic can revise recent hours, so every sync reads them again
-SYNC_BUDGET: Final = 20  # seconds a sync spends paging before it stops; handlers die at 30 s
+SYNC_BUDGET: Final = 18  # seconds a sync may spend reading; handlers die at 30 s
+REQUEST_TIMEOUT: Final = 8  # seconds per report page, so the last page still ends by ~26 s
+TOKEN_FIELDS: Final = ("input", "output", "cache_read", "cache_write")
 MAX_TZ_OFFSET: Final = 14 * 60  # minutes; UTC+14 is the furthest zone
 
 type JSON = Any  # a decoded JSON value: callers check its shape
@@ -225,8 +227,12 @@ def month_start(ts: int, months_back: int = 0) -> int:
 
 
 def usage_path(start: int, end: int, page: str | None) -> str:
-    query = {"starting_at": rfc3339(start), "ending_at": rfc3339(end), "bucket_width": "1h"}
-    query["limit"] = "168"
+    query = {
+        "starting_at": rfc3339(start),
+        "ending_at": rfc3339(end),
+        "bucket_width": "1h",
+        "limit": "168",
+    }
     if page:
         query["page"] = page
     return "/organizations/usage_report/messages?" + urllib.parse.urlencode(query)
@@ -239,25 +245,34 @@ def cost_path(start: int, end: int, page: str | None) -> str:
     return "/organizations/cost_report?" + urllib.parse.urlencode(query)
 
 
-def pages(path: Callable[[str | None], str], key: str, deadline: float) -> Iterator[list[JSON]]:
-    """Each page's buckets, oldest first, until the last page or the deadline."""
-    page: str | None = None
-    while True:
-        status, reply = api("GET", path(page), key, timeout=15)
-        if status != HTTPStatus.OK:
-            raise SyncError(admin_error(status, reply))
-        yield reply.get("data") or []
-        page = reply.get("next_page")
-        if not reply.get("has_more") or not page or time.monotonic() > deadline:
-            return
+class Pages:
+    """A report's pages, oldest first. Stops at the last page, or before starting a request once
+    the deadline has passed, so a sync ends well inside the 30 s handler limit. `complete` says
+    whether the last page was reached."""
+
+    def __init__(self, path: Callable[[str | None], str], key: str, deadline: float) -> None:
+        self.path, self.key, self.deadline = path, key, deadline
+        self.complete = False
+
+    def __iter__(self) -> Iterator[list[JSON]]:
+        page: str | None = None
+        while time.monotonic() < self.deadline:
+            status, reply = api("GET", self.path(page), self.key, timeout=REQUEST_TIMEOUT)
+            if status != HTTPStatus.OK:
+                raise SyncError(admin_error(status, reply))
+            yield reply.get("data") or []
+            page = reply.get("next_page")
+            if not reply.get("has_more") or not page:
+                self.complete = True
+                return
 
 
 def read_usage(key: str, start: int, end: int, deadline: float) -> tuple[list[Row], bool]:
     """(hour, input, output, cache_read, cache_write) per hour bucket, and whether every page
     was read. Empty buckets come back too, as zeros, so revised hours are overwritten."""
     rows: list[Row] = []
-    complete = True
-    for buckets in pages(lambda page: usage_path(start, end, page), key, deadline):
+    pages = Pages(lambda page: usage_path(start, end, page), key, deadline)
+    for buckets in pages:
         for b in buckets:
             results = b.get("results") or []
             cache = [r.get("cache_creation") or {} for r in results]
@@ -274,19 +289,25 @@ def read_usage(key: str, start: int, end: int, deadline: float) -> tuple[list[Ro
                     ),
                 )
             )
-        if time.monotonic() > deadline:
-            complete = False
-    return rows, complete
+    return rows, pages.complete
 
 
-def read_cost(key: str, start: int, end: int, deadline: float) -> list[Row]:
-    """(day, cents) per UTC day. Amounts are decimal strings in cents."""
+def read_cost(key: str, start: int, end: int, deadline: float) -> tuple[list[Row], bool]:
+    """(day, cents) per UTC day, and whether every page was read. Amounts are decimal strings
+    in cents."""
     rows: list[Row] = []
-    for buckets in pages(lambda page: cost_path(start, end, page), key, deadline):
+    pages = Pages(lambda page: cost_path(start, end, page), key, deadline)
+    for buckets in pages:
         for b in buckets:
             cents = sum(float(r.get("amount") or 0) for r in b.get("results") or [])
             rows.append((iso_day(epoch(b["starting_at"])), cents))
-    return rows
+    return rows, pages.complete
+
+
+def clear_usage() -> None:
+    with trick.db() as conn:
+        conn.execute("DELETE FROM usage_hours")
+        conn.execute("DELETE FROM cost_days")
 
 
 def record_sync(at: int, error: str | None) -> None:
@@ -298,14 +319,12 @@ def record_sync(at: int, error: str | None) -> None:
 
 
 def tokens(row: sqlite3.Row | None) -> dict[str, int]:
-    names = ("input", "output", "cache_read", "cache_write")
-    counts = {n: (row[n] or 0) if row else 0 for n in names}
+    counts = {n: (row[n] or 0) if row else 0 for n in TOKEN_FIELDS}
     return {**counts, "total": sum(counts.values())}
 
 
 def total(days: list[dict[str, Any]]) -> dict[str, int]:
-    names = ("input", "output", "cache_read", "cache_write", "total")
-    return {n: sum(d[n] for d in days) for n in names}
+    return {n: sum(d[n] for d in days) for n in (*TOKEN_FIELDS, "total")}
 
 
 # Handlers ---------------------------------------------------------------------
@@ -317,7 +336,8 @@ def total(days: list[dict[str, Any]]) -> dict[str, int]:
 def overview() -> Result:
     with trick.db() as conn:
         hours = conn.execute("SELECT COUNT(*) FROM usage_hours").fetchone()[0]
-    return {"keys": len(load()["keys"]), "admin_key": "admin" in load(), "usage_hours": hours}
+    data = load()
+    return {"keys": len(data["keys"]), "admin_key": "admin" in data, "usage_hours": hours}
 
 
 @trick.handler("key_added")
@@ -402,7 +422,10 @@ def admin_key_saved() -> Result:
     if status != HTTPStatus.OK:
         raise Fail(admin_error(status, reply))
     with store() as data:
+        previous = data.get("admin")
         data["admin"] = {"key": key, "created_at": now, "last_sync": None}
+    if previous and previous["key"] != key:
+        clear_usage()  # it may be another org's key: its usage must not mix with the last one's
     return {"admin_key": {"masked": mask(key)}}
 
 
@@ -412,9 +435,7 @@ def admin_key_deleted() -> Result:
     owner_only()
     with store() as data:
         data.pop("admin", None)
-    with trick.db() as conn:
-        conn.execute("DELETE FROM usage_hours")
-        conn.execute("DELETE FROM cost_days")
+    clear_usage()
     return None
 
 
@@ -435,8 +456,9 @@ def usage_synced() -> Result:
         newest = conn.execute("SELECT MAX(hour) FROM usage_hours").fetchone()[0]
     start = earliest if newest is None else max(earliest, newest - RESYNC_HOURS * HOUR)
     try:
-        hours, complete = read_usage(key, start, now, deadline)
-        days = read_cost(key, month_start(now, months_back=1), now, deadline)
+        # Cost first: two small pages at most, so a long usage backfill can't starve it.
+        days, cost_complete = read_cost(key, month_start(now, months_back=1), now, deadline)
+        hours, usage_complete = read_usage(key, start, now, deadline)
     except SyncError as e:
         record_sync(now, str(e))
         raise Fail(str(e)) from None
@@ -444,7 +466,7 @@ def usage_synced() -> Result:
         conn.executemany("INSERT OR REPLACE INTO usage_hours VALUES (?, ?, ?, ?, ?)", hours)
         conn.executemany("INSERT OR REPLACE INTO cost_days VALUES (?, ?)", days)
     record_sync(now, None)
-    return {"hours": len(hours), "days": len(days), "complete": complete}
+    return {"hours": len(hours), "days": len(days), "complete": cost_complete and usage_complete}
 
 
 @trick.handler("usage_stats")

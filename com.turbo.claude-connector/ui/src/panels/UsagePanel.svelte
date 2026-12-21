@@ -1,55 +1,27 @@
 <script lang="ts">
-  import type { Api, Tokens, UsageStats } from '../lib/api';
+  import type { Api, Tokens } from '../lib/api';
   import { toast } from '../lib/design';
   import Icon from '../lib/Icon.svelte';
+  import { UsageStore } from '../lib/usage.svelte';
 
   let { api, active }: { api: Api; active: boolean } = $props();
 
-  let stats = $state<UsageStats | null>(null);
-  let status = $state<'loading' | 'ready' | 'error'>('loading');
+  // The api never changes for the life of the page, so read it once.
+  // svelte-ignore state_referenced_locally
+  const store = new UsageStore(api);
 
-  async function load() {
-    try {
-      stats = await api.usageStats();
-      status = 'ready';
-    } catch (error) {
-      console.error('usage_stats failed', error);
-      if (status !== 'ready') status = 'error';
-    }
-  }
-
-  // Load each time the tab opens, and when a routine or the chat syncs (docs/frontend.md §4).
+  // Load when the tab opens, and keep it fresh while it stays open.
   $effect(() => {
     if (!active) return;
-    void load();
-    const onMessage = (event: MessageEvent) => {
-      if (event.source !== window.parent) return;
-      const d = event.data;
-      if (d?.type === 'mano-trick-data-changed' && d.trick_id === api.trickId) void load();
-    };
-    const onVisible = () => {
-      if (!document.hidden) void load();
-    };
-    window.addEventListener('message', onMessage);
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      window.removeEventListener('message', onMessage);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
+    void store.refresh();
+    return store.watch();
   });
 
-  // Sync now: the same event the hourly routine runs.
-  let syncing = $state(false);
   async function sync() {
-    if (syncing) return;
-    syncing = true;
     try {
-      await api.usageSynced();
+      await store.sync();
     } catch (error) {
       toast(error instanceof Error ? error.message : "Couldn't sync usage. Try again");
-    } finally {
-      syncing = false;
-      await load();
     }
   }
 
@@ -67,10 +39,8 @@
     saving = true;
     keyError = '';
     try {
-      await api.adminKeySaved({ key: secret.trim() });
+      await store.saveKey(secret.trim());
       secret = '';
-      await load();
-      void sync();
     } catch (error) {
       keyError = error instanceof Error ? error.message : "Couldn't save the key.";
     } finally {
@@ -86,43 +56,38 @@
   async function onRemoveClose() {
     if (removeDialog.returnValue !== 'confirm') return;
     try {
-      await api.adminKeyDeleted();
+      await store.removeKey();
       toast('Removed the admin key');
     } catch (error) {
       console.error('admin_key_deleted failed', error);
       toast("Couldn't remove the key. Try again");
     }
-    await load();
   }
 
-  const n = (value: number) => value.toLocaleString();
+  const count = (value: number) => value.toLocaleString();
   const usd = (value: number) =>
     value.toLocaleString(undefined, { style: 'currency', currency: 'USD' });
-  const time = (unix: number) =>
+  const dayAndTime = (unix: number) =>
     new Date(unix * 1000).toLocaleString(undefined, {
       weekday: 'short',
       hour: 'numeric',
       minute: '2-digit',
     });
-  const weekday = (date: string) =>
+  /** A YYYY-MM-DD date in the reader's words, e.g. "Sun, Dec 20" (or "Sun 20" when short). */
+  const formatDay = (date: string, short = false) =>
     new Date(`${date}T12:00:00`).toLocaleDateString(undefined, {
       weekday: 'short',
       day: 'numeric',
-      month: 'short',
+      ...(short ? {} : { month: 'short' }),
     });
 
   // "In" counts every input token: uncached, read from the cache and written to it.
   const input = (t: Tokens) => t.input + t.cache_read + t.cache_write;
-  const split = (t: Tokens) => `${n(input(t))} in · ${n(t.output)} out`;
-  const shortDay = (date: string) =>
-    new Date(`${date}T12:00:00`).toLocaleDateString(undefined, {
-      weekday: 'short',
-      day: 'numeric',
-    });
-  const week = $derived(stats ? [...stats.days.slice(-7)].reverse() : []);
+  const inAndOut = (t: Tokens) => `${count(input(t))} in · ${count(t.output)} out`;
+  const week = $derived(store.stats ? [...store.stats.days.slice(-7)].reverse() : []);
 </script>
 
-{#if status === 'loading'}
+{#if store.status === 'loading'}
   <div class="loading" aria-busy="true" aria-label="Loading usage">
     {#each [0, 1, 2] as i (i)}
       <div
@@ -132,26 +97,19 @@
       ></div>
     {/each}
   </div>
-{:else if status === 'error' || !stats}
+{:else if store.status === 'error' || !store.stats}
   <div class="pana-empty-state" role="alert">
     <div class="pana-empty-state__text">
       <h2 class="pana-empty-state__title">Couldn't load usage</h2>
       <p class="pana-empty-state__description">Check your connection, then try again.</p>
     </div>
     <div class="pana-empty-state__actions">
-      <button
-        type="button"
-        class="pana-button pana-button--primary"
-        onclick={() => {
-          status = 'loading';
-          void load();
-        }}
-      >
+      <button type="button" class="pana-button pana-button--primary" onclick={store.retry}>
         Try again
       </button>
     </div>
   </div>
-{:else if !stats.admin_key}
+{:else if !store.stats.admin_key}
   <div class="stack">
     <div class="pana-empty-state" role="status">
       <div class="pana-empty-state__icon" aria-hidden="true">
@@ -160,8 +118,7 @@
       <div class="pana-empty-state__text">
         <h2 class="pana-empty-state__title">Connect your usage</h2>
         <p class="pana-empty-state__description">
-          Usage and cost come from Anthropic's Admin API. Create an Admin API key in the Claude
-          Console under Settings, Admin keys, and paste it here.
+          Usage and cost come from Anthropic, read with an Admin API key.
         </p>
       </div>
     </div>
@@ -169,6 +126,9 @@
       <div class="pana-field">
         <div class="pana-field__labels">
           <label class="pana-field__label" for="admin-secret">Admin API key</label>
+          <span class="pana-field__description" id="admin-secret-d">
+            Create one in the Claude Console under Settings, Admin keys.
+          </span>
         </div>
         <div class="pana-text-input" class:pana-text-input--error={keyError}>
           <input
@@ -178,7 +138,7 @@
             autocomplete="off"
             placeholder="sk-ant-admin…"
             aria-invalid={keyError ? 'true' : undefined}
-            aria-describedby={keyError ? 'admin-secret-s' : undefined}
+            aria-describedby={keyError ? 'admin-secret-d admin-secret-s' : 'admin-secret-d'}
             bind:value={secret}
           />
         </div>
@@ -199,13 +159,34 @@
           aria-disabled={saving}
           aria-busy={saving}
         >
-          {saving ? 'Checking…' : 'Save and sync'}
+          Save and sync
         </button>
       </div>
     </form>
   </div>
 {:else}
+  {@const stats = store.stats}
   <div class="stack">
+    {#if store.stale}
+      <div class="pana-banner-frame" role="status">
+        <div class="pana-banner pana-banner--warning">
+          <div class="pana-banner__content">
+            <div class="pana-banner__description">
+              Couldn't refresh usage. These numbers may be out of date.
+            </div>
+          </div>
+          <div class="pana-banner__end">
+            <button
+              type="button"
+              class="pana-button pana-button--secondary pana-button--sm"
+              onclick={store.retry}
+            >
+              Try again
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
     {#if stats.last_sync && !stats.last_sync.ok}
       <div class="pana-banner-frame" role="status">
         <div class="pana-banner pana-banner--warning">
@@ -221,7 +202,8 @@
     <div class="sync">
       <p class="supporting">
         {#if stats.usage_through}
-          Usage through {time(stats.usage_through)}. Anthropic reports it about 30 minutes late.
+          Usage through {dayAndTime(stats.usage_through)}. Anthropic reports it about 30 minutes
+          late.
         {:else if stats.last_sync}
           No usage reported yet.
         {:else}
@@ -231,37 +213,37 @@
       <button
         type="button"
         class="pana-button pana-button--secondary pana-button--sm"
-        aria-disabled={syncing}
-        aria-busy={syncing}
+        aria-disabled={store.syncing}
+        aria-busy={store.syncing}
         onclick={sync}
       >
-        {syncing ? 'Syncing…' : 'Sync now'}
+        Sync now
       </button>
     </div>
 
     <div class="stats">
       <div class="pana-card">
         <h3 class="pana-card__title">Today</h3>
-        <p class="figure">{n(stats.today.total)}</p>
-        <p class="supporting">{split(stats.today)}</p>
-        <p class="supporting">Yesterday {n(stats.yesterday.total)}</p>
+        <p class="figure">{count(stats.today.total)}</p>
+        <p class="supporting">{inAndOut(stats.today)}</p>
+        <p class="supporting">Yesterday {count(stats.yesterday.total)}</p>
       </div>
       <div class="pana-card">
         <h3 class="pana-card__title">Last 7 days</h3>
-        <p class="figure">{n(stats.last_7_days.total)}</p>
-        <p class="supporting">{split(stats.last_7_days)}</p>
+        <p class="figure">{count(stats.last_7_days.total)}</p>
+        <p class="supporting">{inAndOut(stats.last_7_days)}</p>
       </div>
       <div class="pana-card">
         <h3 class="pana-card__title">Last 30 days</h3>
-        <p class="figure">{n(stats.last_30_days.total)}</p>
-        <p class="supporting">{split(stats.last_30_days)}</p>
+        <p class="figure">{count(stats.last_30_days.total)}</p>
+        <p class="supporting">{inAndOut(stats.last_30_days)}</p>
       </div>
       <div class="pana-card">
         <h3 class="pana-card__title">Cost this month</h3>
         <p class="figure">{usd(stats.cost.month_to_date)}</p>
         <p class="supporting">Last month {usd(stats.cost.last_month)}</p>
         {#if stats.cost.through}
-          <p class="supporting">Through {weekday(stats.cost.through)} (UTC)</p>
+          <p class="supporting">Through {formatDay(stats.cost.through)} (UTC)</p>
         {/if}
       </div>
     </div>
@@ -279,10 +261,10 @@
         <tbody>
           {#each week as d (d.date)}
             <tr>
-              <td>{shortDay(d.date)}</td>
-              <td data-align="end">{n(input(d))}</td>
-              <td data-align="end">{n(d.output)}</td>
-              <td data-align="end">{n(d.total)}</td>
+              <td>{formatDay(d.date, true)}</td>
+              <td data-align="end">{count(input(d))}</td>
+              <td data-align="end">{count(d.output)}</td>
+              <td data-align="end">{count(d.total)}</td>
             </tr>
           {/each}
         </tbody>
@@ -292,7 +274,7 @@
     <p class="supporting">To keep this current, ask Pana: "Every hour, sync my Claude usage."</p>
 
     <div class="key-row">
-      <p class="mono">Admin key {stats.admin_key.masked}</p>
+      <p class="mono">Admin key {stats.admin_key?.masked}</p>
       <button
         type="button"
         class="pana-button pana-button--ghost pana-button--sm"
