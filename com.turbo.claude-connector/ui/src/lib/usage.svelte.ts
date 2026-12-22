@@ -10,7 +10,6 @@ export class UsageStore {
   stats = $state<UsageStats | null>(null);
   /** A refresh failed while stats were already on screen. */
   stale = $state(false);
-  syncing = $state(false);
 
   #api: Api;
   #last = '';
@@ -56,33 +55,6 @@ export class UsageStore {
       console.error('usage_stats failed', error);
       if (this.status === 'ready') this.stale = true;
       else this.status = 'error';
-    }
-  }
-
-  /** Run the sync the hourly routine runs. Throws Anthropic's reason when it fails. */
-  sync = async (): Promise<void> => {
-    if (this.syncing) return;
-    this.syncing = true;
-    try {
-      await this.#api.usageSynced();
-    } finally {
-      this.syncing = false;
-      await this.refresh(); // a failed sync is recorded in last_sync
-    }
-  };
-
-  /** Check and keep an admin key, then sync. Throws when Anthropic refuses the key. */
-  async saveKey(key: string) {
-    await this.#api.adminKeySaved({ key });
-    await this.refresh();
-    void this.sync().catch(() => {}); // its failure shows as the last-sync banner
-  }
-
-  async removeKey() {
-    try {
-      await this.#api.adminKeyDeleted();
-    } finally {
-      await this.refresh();
     }
   }
 

@@ -9,5 +9,6 @@ chmod 700 "$TRICK_APP_SUPPORT"
 python3 "$DIR/backend/app.py" --migrate
 chmod 600 "$TRICK_APP_SUPPORT/data.db"
 [ ! -f "$TRICK_APP_SUPPORT/keys.json" ] || chmod 600 "$TRICK_APP_SUPPORT/keys.json"
-# Versions up to 0.3 logged calls in usage.db; usage now comes from Anthropic's reports.
+# Left by versions up to 0.3: an Admin API key nothing uses now, and calls logged in usage.db.
+(cd "$DIR/backend" && python3 -c "import app; app.forget_admin_key()")
 rm -f "$TRICK_APP_SUPPORT/usage.db" "$TRICK_APP_SUPPORT/usage.db.imported"

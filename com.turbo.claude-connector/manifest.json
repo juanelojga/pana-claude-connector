@@ -9,9 +9,6 @@
     "key_added": { "schema": { "label": "string", "key": "string" }, "handler": "scripts/run.sh" },
     "key_deleted": { "schema": { "key_id": "string" }, "handler": "scripts/run.sh" },
     "key_tested": { "schema": { "key_id": "string" }, "handler": "scripts/run.sh" },
-    "admin_key_saved": { "schema": { "key": "string" }, "handler": "scripts/run.sh" },
-    "admin_key_deleted": { "schema": {}, "handler": "scripts/run.sh" },
-    "usage_synced": { "schema": {}, "handler": "scripts/run.sh" },
     "messages": {
       "schema": { "trick_id": "string", "model": "string" },
       "handler": "scripts/run.sh"

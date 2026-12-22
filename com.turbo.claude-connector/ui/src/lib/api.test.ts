@@ -31,9 +31,9 @@ describe('createApi', () => {
 
   it('asks for usage stats in the local time zone', async () => {
     vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(300); // UTC-5
-    const query = vi.fn(async () => ({ ok: true, days: [] }));
+    const query = vi.fn(async () => ({ ok: true, calls: [] }));
     const api = createApi(stub({ query: query as TrickSdk['query'] }));
-    await expect(api.usageStats()).resolves.toMatchObject({ days: [] });
+    await expect(api.usageStats()).resolves.toMatchObject({ calls: [] });
     expect(query).toHaveBeenCalledWith('usage_stats', { tz_offset: '-300' });
     vi.restoreAllMocks();
   });

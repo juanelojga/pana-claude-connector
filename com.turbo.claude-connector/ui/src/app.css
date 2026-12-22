@@ -84,23 +84,8 @@
   overflow-wrap: anywhere;
 }
 
-.stats {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr)); /* four cards: two by two */
-  gap: var(--pana-space-3);
-}
-
 .figure {
   margin: 0;
   font-size: var(--pana-font-size-title);
   font-variant-numeric: tabular-nums;
-}
-
-.sync,
-.key-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--pana-space-2);
 }
