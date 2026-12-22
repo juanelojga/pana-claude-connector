@@ -1,6 +1,6 @@
 # pana-claude-connector
 
-**Claude Connector** is a Pana trick that holds your own Anthropic API keys and lets Pana, and other tricks, call Claude on your credits. It also syncs your organization's Claude usage and cost from Anthropic and shows it per day and per trick.
+**Claude Connector** is a Pana trick that holds your own Anthropic API keys and lets Pana, and other tricks, call Claude on your credits. It also estimates what those calls cost, per month and per trick.
 
 This repo is built on the `pana-system-design` scaffold. It also carries that scaffold's trick template, commands, CI and docs, and the **Pana Design System** that every trick GUI uses.
 
@@ -9,7 +9,7 @@ This repo is built on the `pana-system-design` scaffold. It also carries that sc
 The trick lives in [`com.turbo.claude-connector/`](com.turbo.claude-connector/). Its screen has two tabs:
 
 - **Keys**: add, test and delete Anthropic API keys. Testing a key stores the models it can call.
-- **Usage**: save an Anthropic Admin API key, then sync token usage and cost and see them by day, by month and per calling trick.
+- **Usage**: see the estimated cost this month and last, and the calls, tokens and cost of each calling trick over 30 days. It covers only calls made through the connector and needs no Admin API key. Prices come from the `PRICES` table in `backend/app.py`, which is updated by hand.
 
 Keys are stored with mode 600 in the trick's data folder and are never returned raw. Guests of a shared copy can't use them.
 

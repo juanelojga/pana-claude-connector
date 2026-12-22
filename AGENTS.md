@@ -1,6 +1,6 @@
 # pana-claude-connector
 
-Home of **Claude Connector** (`com.turbo.claude-connector/`), the Pana trick that holds the user's Anthropic API keys, lets other tricks call Claude through its `messages` event, and syncs Claude usage and cost. Its handlers are documented in its `SKILL.md`; [ADR 0001](docs/adr/0001-claude-connector-local-http-no-grants.md) explains why other tricks call it over local HTTP and why `trick_id` never decides access.
+Home of **Claude Connector** (`com.turbo.claude-connector/`), the Pana trick that holds the user's Anthropic API keys, lets other tricks call Claude through its `messages` event, and estimates what those calls cost. Its handlers are documented in its `SKILL.md`; [ADR 0001](docs/adr/0001-claude-connector-local-http-no-grants.md) explains why other tricks call it over local HTTP and why `trick_id` never decides access.
 
 The repo is built on the `pana-system-design` scaffold: docs and tooling for building **Pana tricks**, apps that run inside Pana, the personal AI agent. Each trick is a folder holding:
 

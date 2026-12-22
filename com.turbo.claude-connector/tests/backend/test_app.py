@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from app import trick
-from fake_anthropic import ADMIN_KEY, GOOD_KEY, FakeAnthropic
+from app import Call, Tokens, cost_of, forget_admin_key, log_call, trick
+from fake_anthropic import GOOD_KEY, FakeAnthropic
 from pana_trick import Fail
 
 NOW = 1_797_867_000  # 2026-12-21 15:30 UTC
@@ -112,68 +112,106 @@ class ConnectorTest(unittest.TestCase):
         """Freeze the clock at NOW, 2026-12-21 15:30 UTC."""
         return mock.patch("app.time.time", return_value=NOW)
 
-    def add_admin(self) -> None:
-        reply = self.call("admin_key_saved", key=f" {ADMIN_KEY} ")
-        self.assertEqual(reply, {"ok": True, "admin_key": {"masked": "sk-ant-…0000"}})
-
     def stats(self, tz_offset: str = "0") -> dict[str, Any]:
         with self.at_now():
             return trick.call(
                 "usage_stats", app_support=self.data, params={"tz_offset": tz_offset}, env=self.env
             )
 
-    def test_admin_key_is_checked_masked_and_stored_private(self) -> None:
-        self.add_admin()
-        self.assertNotIn(ADMIN_KEY, json.dumps(self.stats()))
-        keys = self.data / "keys.json"
-        self.assertEqual(json.loads(keys.read_text())["admin"]["key"], ADMIN_KEY)
-        self.assertEqual(stat.S_IMODE(keys.stat().st_mode), 0o600)
-        self.assertEqual(self.stats()["admin_key"], {"masked": "sk-ant-…0000"})
+    def log(self, ts: int, model: str, tokens: Tokens, trick_id: str = "com.you.app") -> None:
+        call = Call(trick_id, model, "k", tokens, ok=True)
+        with (
+            mock.patch.object(trick, "_env", {"TRICK_APP_SUPPORT": str(self.data)}),
+            mock.patch("app.time.time", return_value=ts),
+        ):
+            log_call(call)
 
-    def test_admin_key_must_read_usage(self) -> None:
-        self.assertEqual(
-            self.call("admin_key_saved", key=GOOD_KEY),
-            {"ok": False, "error": "Anthropic rejected this admin key."},
-        )
-        self.assertEqual(
-            self.call("admin_key_saved", key=" "), {"ok": False, "error": "Admin key is required"}
-        )
-        self.assertIsNone(self.stats()["admin_key"])
+    def test_cost_of_a_call(self) -> None:
+        million = 1_000_000
+        cases: list[tuple[str, Tokens, float | None]] = [
+            ("claude-opus-5-6", Tokens(input=50_000, output=15_000), 0.50),
+            ("claude-opus-5-6", Tokens(cache_read=million), 0.20),
+            ("claude-opus-5-6", Tokens(cache_write_5m=million), 5),
+            ("claude-opus-5-6", Tokens(cache_write_1h=million), 8),
+            ("claude-haiku-4-5-20251001", Tokens(input=million), 1),  # a dated snapshot
+            ("claude-haiku-5-5", Tokens(input=100_000), 0.01),
+            # Over 100,000 prompt tokens, cached ones included, the whole call costs more.
+            ("claude-haiku-5-5", Tokens(input=100_000, cache_read=100_000), 0.055),
+            ("claude-next", Tokens(input=1), None),
+        ]
+        for model, tokens, dollars in cases:
+            with self.subTest(model=model, tokens=tokens):
+                cost = cost_of(model, tokens)
+                if dollars is None:
+                    self.assertIsNone(cost)
+                else:
+                    self.assertAlmostEqual(cost or 0, dollars)
 
-    def test_sync_needs_an_admin_key(self) -> None:
-        self.assertEqual(
-            self.call("usage_synced"),
-            {"ok": False, "error": "Add an Admin API key on the Usage tab first."},
-        )
+    def test_cost_by_local_month(self) -> None:
+        december = 1_796_083_200  # 2026-12-01 00:00 UTC
+        million = Tokens(input=1_000_000)
+        self.log(december - 31 * 86400, "claude-haiku-4-5", million)  # October
+        self.log(december - 3600, "claude-sonnet-4-6", million)
+        self.log(december + 3600, "claude-opus-4-6", million)
+        cost = self.stats()["cost"]
+        self.assertEqual((cost["month_to_date"], cost["last_month"]), (5, 3))
+        # UTC-5: December starts at 05:00 UTC, so both calls were in November.
+        cost = self.stats("-300")["cost"]
+        self.assertEqual((cost["month_to_date"], cost["last_month"]), (0, 8))
 
-    def test_first_sync_reads_31_days_of_hours_and_two_months_of_cost(self) -> None:
-        self.add_admin()
-        with self.at_now():
-            reply = self.call("usage_synced")
-        self.assertEqual(reply, {"ok": True, "hours": 31 * 24, "days": 50, "complete": True})
+    def test_an_unknown_price_is_reported_not_counted_as_free(self) -> None:
+        self.log(NOW, "claude-haiku-4-5", Tokens(input=1_000_000))
+        self.log(NOW, "claude-next", Tokens(input=1_000_000))
         stats = self.stats()
-        self.assertEqual(stats["last_sync"], {"ok": True, "at": NOW})
-        self.assertEqual(stats["usage_through"], NOW - 30 * 60)  # 15:00, the last whole hour
+        self.assertEqual(stats["cost"]["unpriced_models"], ["claude-next"])
+        self.assertEqual(stats["cost"]["month_to_date"], 1)
+        self.assertEqual((stats["calls"][0]["cost"], stats["calls"][0]["unpriced"]), (1, 1))
 
-    def test_stats_for_the_local_day(self) -> None:
-        self.add_admin()
-        with self.at_now():
-            self.call("usage_synced")
-        utc = self.stats()
-        hour = {"input": 100, "output": 50, "cache_read": 10, "cache_write": 5, "total": 165}
+    def test_cached_tokens_are_logged_and_priced(self) -> None:
+        self.tested_key()
+        usage = {
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "cache_read_input_tokens": 2000,
+            "cache_creation_input_tokens": 700,
+            "cache_creation": {"ephemeral_5m_input_tokens": 400, "ephemeral_1h_input_tokens": 300},
+        }
+        with (
+            self.at_now(),
+            mock.patch("app.refresh_models", return_value=None),
+            mock.patch("app.api", return_value=(200, {"content": [], "usage": usage})),
+        ):
+            reply = self.ask(messages="hi")
+        self.assertEqual(reply["usage"], {"input": 100, "output": 10})
+        (row,) = self.calls()
         self.assertEqual(
-            utc["today"], {"date": "2026-12-21", **{k: v * 15 for k, v in hour.items()}}
+            (row["cache_read"], row["cache_write_5m"], row["cache_write_1h"]), (2000, 400, 300)
         )
-        self.assertEqual(utc["yesterday"]["total"], 165 * 24)
-        self.assertEqual(utc["last_7_days"]["input"], 100 * (6 * 24 + 15))
-        self.assertEqual(len(utc["days"]), 30)
-        self.assertEqual(utc["days"][0]["date"], "2026-11-22")
-        self.assertEqual(
-            utc["cost"],
-            {"currency": "USD", "month_to_date": 30.0, "last_month": 45.0, "through": "2026-12-20"},
+        (c,) = self.stats()["calls"]
+        self.assertEqual((c["input"], c["output"]), (2800, 10))
+        self.assertEqual(c["cost"], 0.00145)  # 100 + 200 + 500 + 600 + 50 dollars per million
+
+    def test_calls_logged_before_the_upgrade_are_priced(self) -> None:
+        conn = sqlite3.connect(self.data / "data.db")
+        for script in trick.migrations[:3]:
+            conn.executescript(script)
+        conn.execute(
+            "INSERT INTO calls VALUES (?, 'com.you.app', 'claude-haiku-4-5', 'k', 1000000, 0, 1)",
+            (NOW,),
         )
-        # UTC-5: it is 10:30 on the 21st, so today started at 05:00 UTC.
-        self.assertEqual(self.stats("-300")["today"]["input"], 100 * 10)
+        conn.execute("PRAGMA user_version = 3")
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.stats()["cost"]["month_to_date"], 1)
+
+    def test_the_old_admin_key_is_erased(self) -> None:
+        self.add_key()
+        keys = self.data / "keys.json"
+        data = json.loads(keys.read_text())
+        keys.write_text(json.dumps({**data, "admin": {"key": "sk-ant-admin01-old"}}))
+        with mock.patch.object(trick, "_env", {"TRICK_APP_SUPPORT": str(self.data)}):
+            forget_admin_key()
+        self.assertEqual(json.loads(keys.read_text()), data)
 
     def test_stats_refuse_a_bad_offset(self) -> None:
         self.assertFalse(self.stats("abc")["ok"])
@@ -183,67 +221,19 @@ class ConnectorTest(unittest.TestCase):
         )
 
     def test_empty_stats(self) -> None:
-        stats = self.stats()
-        self.assertIsNone(stats["last_sync"])
-        self.assertIsNone(stats["usage_through"])
-        self.assertEqual(stats["last_30_days"]["total"], 0)
-        self.assertEqual(stats["cost"]["month_to_date"], 0)
-
-    def test_a_sync_out_of_time_resumes_from_what_it_kept(self) -> None:
-        self.add_admin()
-        # Time for three report pages: both cost pages and one page of hours.
-        clock = iter([0.0, 0.0, 1.0, 2.0, 99.0])
-        with self.at_now(), mock.patch("app.time.monotonic", lambda: next(clock, 99.0)):
-            reply = self.call("usage_synced")
-        self.assertEqual((reply["hours"], reply["days"], reply["complete"]), (168, 50, False))
-        with self.at_now():
-            reply = self.call("usage_synced")
-        # From 48 hours before the newest stored hour, up to now.
-        self.assertEqual((reply["hours"], reply["complete"]), (31 * 24 - 168 + 48 + 1, True))
-
-    def test_failed_sync_is_recorded(self) -> None:
-        self.add_admin()
-        keys = self.data / "keys.json"
-        data = json.loads(keys.read_text())
-        data["admin"]["key"] = "sk-ant-admin01-revoked"
-        keys.write_text(json.dumps(data))
-        refused = {"ok": False, "error": "Anthropic rejected this admin key."}
-        with self.at_now():
-            self.assertEqual(self.call("usage_synced"), refused)
         self.assertEqual(
-            self.stats()["last_sync"], {"ok": False, "at": NOW, "error": refused["error"]}
+            self.stats(),
+            {
+                "ok": True,
+                "cost": {
+                    "currency": "USD",
+                    "month_to_date": 0,
+                    "last_month": 0,
+                    "unpriced_models": [],
+                },
+                "calls": [],
+            },
         )
-
-    def test_a_different_admin_key_starts_afresh(self) -> None:
-        self.add_admin()
-        with self.at_now():
-            self.call("usage_synced")
-        self.add_admin()  # the same key again keeps the usage
-        self.assertGreater(self.stats()["last_30_days"]["total"], 0)
-        keys = self.data / "keys.json"
-        data = json.loads(keys.read_text())
-        data["admin"]["key"] = "sk-ant-admin01-other-org"
-        keys.write_text(json.dumps(data))
-        self.add_admin()
-        self.assertEqual(self.stats()["last_30_days"]["total"], 0)
-
-    def test_deleting_the_admin_key_forgets_its_usage(self) -> None:
-        self.add_admin()
-        with self.at_now():
-            self.call("usage_synced")
-        self.assertEqual(self.call("admin_key_deleted"), {"ok": True})
-        stats = self.stats()
-        self.assertIsNone(stats["admin_key"])
-        self.assertEqual((stats["last_30_days"]["total"], stats["cost"]["last_month"]), (0, 0))
-
-    def test_guests_cannot_manage_or_sync_usage(self) -> None:
-        self.add_admin()
-        self.env["TRICK_CALLER_ROLE"] = "guest"
-        refused = {"ok": False, "error": "Only the owner can manage Anthropic keys."}
-        self.assertEqual(self.call("admin_key_saved", key=ADMIN_KEY), refused)
-        self.assertEqual(self.call("admin_key_deleted"), refused)
-        self.assertEqual(self.call("usage_synced"), refused)
-        self.assertTrue(self.stats()["ok"])
 
     # Models and messages ------------------------------------------------------
 
@@ -424,8 +414,24 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(
             self.stats()["calls"],
             [
-                {"trick_id": "com.other.trick", "calls": 1, "input": 0, "output": 0, "errors": 1},
-                {"trick_id": "com.you.app", "calls": 1, "input": 12, "output": 7, "errors": 0},
+                {
+                    "trick_id": "com.other.trick",
+                    "calls": 1,
+                    "input": 0,
+                    "output": 0,
+                    "errors": 1,
+                    "cost": 0,
+                    "unpriced": 0,  # it failed, so it cost nothing
+                },
+                {
+                    "trick_id": "com.you.app",
+                    "calls": 1,
+                    "input": 12,
+                    "output": 7,
+                    "errors": 0,
+                    "cost": 0.000047,
+                    "unpriced": 0,
+                },
             ],
         )
 
@@ -447,10 +453,9 @@ class ConnectorTest(unittest.TestCase):
             conn.close()
 
     def test_overview(self) -> None:
-        self.add_admin()
-        self.assertEqual(
-            self.call("overview"), {"ok": True, "keys": 0, "admin_key": True, "usage_hours": 0}
-        )
+        self.tested_key()
+        self.ask(messages="hi")
+        self.assertEqual(self.call("overview"), {"ok": True, "keys": 1, "calls": 1})
 
     def test_crash_becomes_ok_false(self) -> None:
         with (

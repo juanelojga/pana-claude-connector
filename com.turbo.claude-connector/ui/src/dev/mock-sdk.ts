@@ -5,10 +5,9 @@
 //   localStorage.mockMode = 'empty' | 'error' | 'slow' | ''   then reload
 //   mock.reset()                     back to the seed data
 import type { QueryParams, TrickSdk } from '../lib/sdk';
-import type { Day, Key, Sync, Tokens, TrickCalls } from '../lib/api';
+import type { Key, TrickCalls } from '../lib/api';
 
 const GOOD = 'sk-ant-';
-const ADMIN = 'sk-ant-admin';
 
 interface StoredKey extends Omit<Key, 'masked'> {
   key: string;
@@ -17,9 +16,6 @@ interface StoredKey extends Omit<Key, 'masked'> {
 interface Db {
   next: number;
   keys: StoredKey[];
-  admin: { key: string; last_sync: Sync | null } | null;
-  /** Whether usage_synced has run: until then there is no usage to show. */
-  synced: boolean;
   /** messages calls, newest last. Older saved mocks lack it. */
   calls?: Call[];
 }
@@ -38,6 +34,12 @@ const MODELS = [
   { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
   { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5' },
 ];
+/** USD per million tokens [input, output]. The backend's PRICES has every model. */
+const PRICES: Record<string, [number, number]> = {
+  'claude-opus-4-6': [5, 25],
+  'claude-sonnet-4-6': [3, 15],
+  'claude-haiku-4-5': [1, 5],
+};
 
 const KEY = 'mock-com.turbo.claude-connector';
 const seed = (): Db => ({
@@ -52,8 +54,6 @@ const seed = (): Db => ({
       created_at: 1_765_000_000,
     },
   ],
-  admin: { key: 'sk-ant-admin01-mock-5678', last_sync: null },
-  synced: true,
   calls: [
     ...Array.from({ length: 14 }, (_, i) => ({
       ts: 1_765_000_000 + i,
@@ -71,43 +71,24 @@ const seed = (): Db => ({
       output: 410,
       ok: true,
     })),
+    {
+      ts: 1_765_000_200,
+      trick_id: 'com.turbo.grill-me',
+      model: 'claude-next',
+      input: 700,
+      output: 300,
+      ok: true,
+    },
   ].map((c) => ({ ...c, ts: Math.floor(Date.now() / 1000) - DAY + (c.ts % 1000) })),
 });
 
 const DAY = 86_400;
-const iso = (unix: number) => new Date(unix * 1000).toISOString().slice(0, 10);
 
-/** A believable day of usage that differs from day to day but is stable for a date. */
-function dayOf(date: string, part = 1): Day {
-  const seed = [...date].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 9973, 7);
-  const t = (base: number) => Math.round(base * (0.6 + (seed % 80) / 100) * part);
-  const tokens = {
-    input: t(42_000),
-    output: t(18_500),
-    cache_read: t(160_000),
-    cache_write: t(9_000),
-  };
-  return { date, ...tokens, total: Object.values(tokens).reduce((a, b) => a + b, 0) };
-}
-
-const zero = (date: string): Day => ({
-  date,
-  input: 0,
-  output: 0,
-  cache_read: 0,
-  cache_write: 0,
-  total: 0,
-});
-
-function sum(days: Day[]): Tokens {
-  const total = (k: keyof Tokens) => days.reduce((a, d) => a + d[k], 0);
-  return {
-    input: total('input'),
-    output: total('output'),
-    cache_read: total('cache_read'),
-    cache_write: total('cache_write'),
-    total: total('total'),
-  };
+/** Like the backend's cost_of: null when the model's price is unknown. */
+function costOf(c: Call): number | null {
+  if (!c.ok) return 0;
+  const price = PRICES[c.model];
+  return price ? (c.input * price[0] + c.output * price[1]) / 1_000_000 : null;
 }
 
 function usageStats(db: Db, tzOffset: string) {
@@ -117,32 +98,22 @@ function usageStats(db: Db, tzOffset: string) {
     return fail('tz_offset must be minutes east of UTC, between -840 and 840.');
   const now = Math.floor(Date.now() / 1000);
   const shift = offset * 60;
-  const today = Math.floor((now + shift) / DAY) * DAY - shift;
-  const hasData = Boolean(db.admin && db.synced);
-  const days: Day[] = [];
-  for (let day = today - 29 * DAY; day <= today; day += DAY) {
-    const date = iso(day + shift);
-    const part = day === today ? ((now - today) / DAY) * 0.8 : 1; // today so far, ~30 min late
-    days.push(hasData ? dayOf(date, part) : zero(date));
-  }
-  const dayOfMonth = Number(iso(now).slice(8, 10));
+  const local = new Date((now + shift) * 1000);
+  const monthStart = (back: number) =>
+    Date.UTC(local.getUTCFullYear(), local.getUTCMonth() - back, 1) / 1000 - shift;
+  const calls = db.calls ?? [];
+  const sum = (from: number, to: number) =>
+    calls.reduce((a, c) => a + (c.ts >= from && c.ts < to ? (costOf(c) ?? 0) : 0), 0);
+  const unpriced = calls.filter((c) => costOf(c) === null).map((c) => c.model);
   return {
     ok: true,
-    admin_key: db.admin ? { masked: mask(db.admin.key) } : null,
-    last_sync: db.admin?.last_sync ?? null,
-    usage_through: hasData ? Math.floor(now / 3600) * 3600 - 3600 : null,
-    today: days[29],
-    yesterday: days[28],
-    last_7_days: sum(days.slice(-7)),
-    last_30_days: sum(days),
-    days,
     cost: {
       currency: 'USD',
-      month_to_date: hasData ? Math.round((dayOfMonth - 1) * 412.37) / 100 : 0,
-      last_month: hasData ? 131.94 : 0,
-      through: hasData ? iso(now - DAY) : null,
+      month_to_date: sum(monthStart(0), Infinity),
+      last_month: sum(monthStart(1), monthStart(0)),
+      unpriced_models: [...new Set(unpriced)].sort(),
     },
-    calls: callsByTrick(db.calls ?? [], now - 30 * DAY),
+    calls: callsByTrick(calls, now - 30 * DAY),
   };
 }
 
@@ -156,11 +127,15 @@ function callsByTrick(calls: Call[], since: number): TrickCalls[] {
       input: 0,
       output: 0,
       errors: 0,
+      cost: 0,
+      unpriced: 0,
     };
     row.calls += 1;
     row.input += c.input;
     row.output += c.output;
     row.errors += c.ok ? 0 : 1;
+    row.cost += costOf(c) ?? 0;
+    row.unpriced += costOf(c) === null ? 1 : 0;
     by.set(c.trick_id, row);
   }
   return [...by.values()].sort((a, b) => b.calls - a.calls || a.trick_id.localeCompare(b.trick_id));
@@ -243,8 +218,7 @@ const handlers: { query: Record<string, Handler>; event: Record<string, Handler>
     overview: (db) => ({
       ok: true,
       keys: db.keys.length,
-      admin_key: Boolean(db.admin),
-      usage_hours: db.synced ? 744 : 0,
+      calls: db.calls?.length ?? 0,
     }),
     list_keys: (db) => ({ ok: true, keys: db.keys.map(pub) }),
     usage_stats: (db, { tz_offset }) => usageStats(db, String(tz_offset ?? '0')),
@@ -284,27 +258,6 @@ const handlers: { query: Record<string, Handler>; event: Record<string, Handler>
       k.last_test = { ok: true, at };
       return { ok: true, models: MODELS };
     },
-    // Keys that start with sk-ant-admin read usage; anything else is rejected, like a bad key.
-    admin_key_saved: (db, { key }) => {
-      const secret = String(key ?? '').trim();
-      if (!secret) return fail('Admin key is required');
-      if (!secret.startsWith(ADMIN)) return fail('Anthropic rejected this admin key.');
-      db.admin = { key: secret, last_sync: null };
-      db.synced = false;
-      return { ok: true, admin_key: { masked: mask(secret) } };
-    },
-    admin_key_deleted: (db) => {
-      db.admin = null;
-      db.synced = false;
-      return { ok: true };
-    },
-    usage_synced: (db) => {
-      if (!db.admin) return fail('Add an Admin API key on the Usage tab first.');
-      db.admin.last_sync = { ok: true, at: Math.floor(Date.now() / 1000) };
-      const hours = db.synced ? 49 : 744;
-      db.synced = true;
-      return { ok: true, hours, days: 50, complete: true };
-    },
     messages: (db, input) => messages(db, input),
     // pana:mock-event (npm run trick:add inserts event handlers above this line)
   },
@@ -321,7 +274,7 @@ export function Trick({ id }: { id: string }): TrickSdk {
     if (mode === 'error') throw new Error('Request failed: 500');
     const fn = handlers[kind][name];
     if (!fn) throw new Error('Request failed: 404');
-    const db: Db = mode === 'empty' ? { next: 1, keys: [], admin: null, synced: false } : read();
+    const db: Db = mode === 'empty' ? { next: 1, keys: [] } : read();
     const out = fn(db, input);
     if (kind === 'event' && mode !== 'empty') write(db);
     return structuredClone(out);
