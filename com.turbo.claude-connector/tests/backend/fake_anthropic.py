@@ -3,6 +3,7 @@ Point the handlers at it with CC_API_BASE=<server.base>."""
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, ClassVar
 
@@ -15,12 +16,13 @@ MODELS = [
 
 class FakeAnthropic:
     """Serves GET /v1/models in two pages, and POST /v1/messages (an echo; unknown models get
-    404). `requests` keeps each messages body."""
+    404). `requests` keeps each messages body; `handler.delay` slows its replies, in seconds."""
 
     def __init__(self) -> None:
         class Handler(BaseHTTPRequestHandler):
             pages: ClassVar[int] = 0
             requests: ClassVar[list[dict[str, Any]]] = []
+            delay: ClassVar[float] = 0
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
@@ -61,6 +63,7 @@ class FakeAnthropic:
                     self.reply(404, {"type": "error", "error": error})
                     return
                 Handler.requests.append(body)
+                time.sleep(Handler.delay)
                 last = body["messages"][-1]["content"]
                 self.reply(
                     200,
@@ -73,6 +76,7 @@ class FakeAnthropic:
                 )
 
         self.requests = Handler.requests
+        self.handler = Handler
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()

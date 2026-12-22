@@ -18,6 +18,8 @@ interface Db {
   keys: StoredKey[];
   /** messages calls, newest last. Older saved mocks lack it. */
   calls?: Call[];
+  /** message_result replies by job id. */
+  jobs?: Record<string, unknown>;
 }
 
 interface Call {
@@ -205,6 +207,23 @@ function messages(db: Db, input: Record<string, unknown>) {
   };
 }
 
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** Like the backend's message_started, but the call is over at once. */
+function messageStarted(db: Db, input: Record<string, unknown>) {
+  if (input.effort != null && !EFFORTS.includes(String(input.effort)))
+    return fail(`effort must be one of: ${EFFORTS.join(', ')}`);
+  const logged = db.calls?.length ?? 0;
+  const reply = messages(db, input) as { ok: boolean; error?: string };
+  // Bad input is refused before the call is logged; later failures are the job's outcome.
+  if (!reply.ok && (db.calls?.length ?? 0) === logged) return reply;
+  const job_id = `j${db.next++}`;
+  (db.jobs ??= {})[job_id] = reply.ok
+    ? { ...reply, status: 'done' }
+    : { ok: true, status: 'error', error: reply.error };
+  return { ok: true, job_id };
+}
+
 const mask = (k: string) => (k.length > 12 ? `${k.slice(0, 7)}…${k.slice(-4)}` : '…');
 const pub = ({ key, ...k }: StoredKey): Key => ({ ...k, masked: mask(key) });
 const find = (db: Db, id: unknown) => db.keys.find((k) => k.id === id);
@@ -223,6 +242,7 @@ const handlers: { query: Record<string, Handler>; event: Record<string, Handler>
     list_keys: (db) => ({ ok: true, keys: db.keys.map(pub) }),
     usage_stats: (db, { tz_offset }) => usageStats(db, String(tz_offset ?? '0')),
     list_models: (db) => listModels(db),
+    message_result: (db, { job_id }) => db.jobs?.[String(job_id)] ?? fail('Unknown job'),
     // pana:mock-query (npm run trick:add inserts query handlers above this line)
   },
   event: {
@@ -259,6 +279,7 @@ const handlers: { query: Record<string, Handler>; event: Record<string, Handler>
       return { ok: true, models: MODELS };
     },
     messages: (db, input) => messages(db, input),
+    message_started: (db, input) => messageStarted(db, input),
     // pana:mock-event (npm run trick:add inserts event handlers above this line)
   },
 };

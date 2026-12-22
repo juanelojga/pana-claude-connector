@@ -23,7 +23,7 @@ curl -s -X POST localhost:8443/tricks/com.turbo.claude-connector/_api/events/mes
   -d '{"trick_id":"com.you.app","model":"claude-sonnet-4-6","messages":"Summarize: ...","max_tokens":512}'
 ```
 
-Pana does not officially support trick-to-trick calls, so this route may change. `trick_id` is self-declared and is used only to count calls. The call must finish within the 30 s handler limit. [ADR 0001](docs/adr/0001-claude-connector-local-http-no-grants.md) records why the connector works this way. The handlers, their arguments and their replies are documented in the trick's [`SKILL.md`](com.turbo.claude-connector/SKILL.md).
+Pana does not officially support trick-to-trick calls, so this route may change. `trick_id` is self-declared and is used only to count calls. The call must finish within the 30 s handler limit; `message_started` runs a longer one in the background, up to 5 minutes, and `message_result` returns its outcome. [ADR 0001](docs/adr/0001-claude-connector-local-http-no-grants.md) records why the connector works this way. The handlers, their arguments and their replies are documented in the trick's [`SKILL.md`](com.turbo.claude-connector/SKILL.md).
 
 ### Develop it
 
