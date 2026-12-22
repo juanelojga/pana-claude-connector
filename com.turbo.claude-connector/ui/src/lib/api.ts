@@ -77,6 +77,17 @@ export type MessagesReply = Result & {
   usage: { input: number; output: number };
 };
 
+/** A type, not an interface: sendEvent takes a Record. Long text may go on in messages_2, ... */
+export type MessageStartedInput = MessagesInput & {
+  effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+};
+export type MessageStartedReply = Result & { job_id: string };
+/** A failed call is an outcome, not a failed query: ok stays true. */
+export type MessageResultReply =
+  | (Result & { status: 'running' })
+  | (Result & { status: 'error'; error: string })
+  | (MessagesReply & { status: 'done' });
+
 // pana:types (npm run trick:add inserts reply types above this line)
 
 /** A handler can fail two ways: the SDK throws (non-2xx), or it returns { ok: false }. */
@@ -103,6 +114,10 @@ export function createApi(trick: TrickSdk) {
     },
     messages: (input: MessagesInput) => call(trick.sendEvent<MessagesReply>('messages', input)),
     listModels: () => call(trick.query<ListModelsReply>('list_models')),
+    messageStarted: (input: MessageStartedInput) =>
+      call(trick.sendEvent<MessageStartedReply>('message_started', input)),
+    messageResult: (input: { job_id: string }) =>
+      call(trick.query<MessageResultReply>('message_result', input)),
     // pana:api (npm run trick:add inserts methods above this line)
   };
 }

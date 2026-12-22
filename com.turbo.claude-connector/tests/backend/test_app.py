@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from app import Call, Tokens, cost_of, forget_admin_key, log_call, trick
+from app import Call, Tokens, cost_of, forget_admin_key, log_call, run_job, trick
 from fake_anthropic import GOOD_KEY, FakeAnthropic
 from pana_trick import Fail
 
@@ -435,12 +435,100 @@ class ConnectorTest(unittest.TestCase):
             ],
         )
 
+    # Background calls ---------------------------------------------------------
+
+    def start(self, **payload: object) -> dict[str, Any]:
+        payload = {"trick_id": "com.you.app", "model": "claude-haiku-4-5", **payload}
+        with mock.patch("app.start_worker"):
+            return self.call("message_started", **payload)
+
+    def result(self, job_id: str) -> dict[str, Any]:
+        return trick.call(
+            "message_result", app_support=self.data, params={"job_id": job_id}, env=self.env
+        )
+
+    def work(self, job_id: str) -> None:
+        env = {**self.env, "TRICK_APP_SUPPORT": str(self.data)}
+        with mock.patch.object(trick, "_env", env):
+            run_job(job_id)
+
+    def jobs(self) -> list[Any]:
+        conn = sqlite3.connect(self.data / "data.db")
+        try:
+            return list(conn.execute("SELECT id, request FROM jobs"))
+        finally:
+            conn.close()
+
+    def test_a_job_checks_its_input_before_it_starts(self) -> None:
+        self.call("overview")  # creates the database
+        self.assertEqual(
+            self.start(messages="hi")["error"], "Add an Anthropic key in Claude Connector first."
+        )
+        self.tested_key()
+        cases: dict[str, dict[str, object]] = {
+            "messages is required": {},
+            "messages_2 must be a string": {"messages": "hi", "messages_2": 3},
+            "effort must be one of: low, medium, high, xhigh, max": {
+                "messages": "hi",
+                "effort": "huge",
+            },
+        }
+        for error, payload in cases.items():
+            with self.subTest(error):
+                self.assertEqual(self.start(**payload), {"ok": False, "error": error})
+        self.assertEqual(self.jobs(), [])
+
+    def test_a_job_gets_its_own_limits_and_drops_the_prompt(self) -> None:
+        self.tested_key()
+        job_id = self.start(messages="secret plan")["job_id"]
+        self.assertIn("secret plan", self.jobs()[0][1])
+        reply = {"content": [{"type": "text", "text": "ok"}], "usage": {}}
+        with (
+            mock.patch("app.time.monotonic", return_value=0.0),
+            mock.patch("app.api", return_value=(200, reply)) as api,
+        ):
+            self.work(job_id)
+        self.assertEqual(api.call_args.kwargs["timeout"], 300)
+        body = api.call_args.args[3]
+        self.assertEqual(body["max_tokens"], 16_000)
+        self.assertNotIn("output_config", body)
+        self.assertEqual(self.jobs(), [(job_id, "")])
+        self.assertEqual(self.result(job_id)["text"], "ok")
+
+    def test_a_job_reports_a_deleted_key_and_a_crash(self) -> None:
+        key_id = self.tested_key()
+        crashed = self.start(messages="hi")["job_id"]
+        with mock.patch("app.api", side_effect=RuntimeError("boom")):
+            self.work(crashed)
+        self.assertEqual(self.result(crashed)["error"], "The call failed: RuntimeError")
+        orphan = self.start(messages="hi")["job_id"]
+        self.call("key_deleted", key_id=key_id)
+        self.work(orphan)
+        self.assertEqual(
+            self.result(orphan), {"ok": True, "status": "error", "error": "Unknown key"}
+        )
+
+    def test_a_dead_worker_counts_as_interrupted_and_old_jobs_go(self) -> None:
+        self.tested_key()
+        with mock.patch("app.time.time", return_value=NOW):
+            job_id = self.start(messages="hi")["job_id"]
+        for seconds, status in ((330, "running"), (331, "error")):
+            with mock.patch("app.time.time", return_value=NOW + seconds):
+                self.assertEqual(self.result(job_id)["status"], status)
+        with mock.patch("app.time.time", return_value=NOW + 86401):
+            self.start(messages="hi")
+        self.assertEqual(self.result(job_id), {"ok": False, "error": "Unknown job"})
+
     def test_guests_cannot_call_claude(self) -> None:
         self.tested_key()
         self.env["TRICK_CALLER_ROLE"] = "guest"
         self.assertEqual(
             self.ask(messages="hi"),
             {"ok": False, "error": "Guests can't call Claude with the owner's keys."},
+        )
+        self.assertFalse(self.start(messages="hi")["ok"])
+        self.assertEqual(
+            self.result("x")["error"], "Guests can't call Claude with the owner's keys."
         )
         self.assertTrue(self.call("list_models")["ok"])
 

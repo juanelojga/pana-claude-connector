@@ -12,6 +12,10 @@
     "messages": {
       "schema": { "trick_id": "string", "model": "string" },
       "handler": "scripts/run.sh"
+    },
+    "message_started": {
+      "schema": { "trick_id": "string", "model": "string" },
+      "handler": "scripts/run.sh"
     }
   },
   "queries": {
@@ -22,6 +26,11 @@
       "handler": "scripts/run.sh",
       "returns": "object"
     },
-    "list_models": { "params": {}, "handler": "scripts/run.sh", "returns": "object" }
+    "list_models": { "params": {}, "handler": "scripts/run.sh", "returns": "object" },
+    "message_result": {
+      "params": { "job_id": "string" },
+      "handler": "scripts/run.sh",
+      "returns": "object"
+    }
   }
 }

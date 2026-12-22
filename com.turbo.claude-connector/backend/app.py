@@ -15,6 +15,8 @@ import fcntl
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -47,6 +49,9 @@ MIGRATIONS = [
     " ALTER TABLE calls ADD COLUMN cache_read INTEGER NOT NULL DEFAULT 0;"
     " ALTER TABLE calls ADD COLUMN cache_write_5m INTEGER NOT NULL DEFAULT 0;"
     " ALTER TABLE calls ADD COLUMN cache_write_1h INTEGER NOT NULL DEFAULT 0;",
+    # Background calls, kept for a day. request holds the prompt only until the call ends.
+    "CREATE TABLE jobs(id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, status TEXT NOT NULL,"
+    " request TEXT NOT NULL, result TEXT NOT NULL DEFAULT '{}');",
 ]
 
 trick = Trick(MIGRATIONS)
@@ -61,6 +66,11 @@ REFRESH_TIMEOUT: Final = 4  # seconds a model-list refresh may take inside messa
 MESSAGES_BUDGET: Final = 24  # seconds messages may spend on Anthropic in all; handlers die at 30 s
 DEFAULT_MAX_TOKENS: Final = 1024
 CALLS_KEPT_DAYS: Final = 90
+JOB_BUDGET: Final = 300  # seconds a background call may take
+JOB_GRACE: Final = 30  # seconds more before a job without an outcome counts as interrupted
+JOB_MAX_TOKENS: Final = 16_000  # thinking counts, and background calls are the long ones
+EFFORTS: Final = ("low", "medium", "high", "xhigh", "max")
+WORKER_FLAG: Final = "--job"
 
 type JSON = Any  # a decoded JSON value: callers check its shape
 type Key = dict[str, Any]
@@ -84,6 +94,20 @@ def field(name: str, default: object = None) -> JSON:
 def text(name: str) -> str:
     value = field(name)
     return value.strip() if isinstance(value, str) else ""
+
+
+def joined(name: str, default: object = None) -> JSON:
+    """A field whose text may continue in name_2, name_3 and so on: each field arrives as one
+    environment variable, and Linux caps those at 128 KB."""
+    value = field(name, default)
+    if not isinstance(value, str):
+        return value
+    parts = [value]
+    while (part := field(f"{name}_{len(parts) + 1}")) is not None:
+        if not isinstance(part, str):
+            raise Fail(f"{name}_{len(parts) + 1} must be a string")
+        parts.append(part)
+    return "".join(parts)
 
 
 # Keys -------------------------------------------------------------------------
@@ -516,30 +540,49 @@ def usage_stats() -> Result:
     }
 
 
-@trick.handler("messages")
-def messages() -> Result:
-    """Call Claude for another trick with one of the stored keys, inside the 30 s handler limit.
-    Any model id goes through, so a new model works before the stored lists know it. An unknown
-    model, or a list over a week old, fetches the key's model list again."""
+def no_guests() -> None:
     if trick.env.get("TRICK_CALLER_ROLE") == "guest":
         raise Fail("Guests can't call Claude with the owner's keys.")
-    deadline = time.monotonic() + MESSAGES_BUDGET
+
+
+class Request(NamedTuple):
+    """One Messages API request, checked and ready to send."""
+
+    trick_id: str
+    key_id: str
+    body: dict[str, Any]
+
+
+def read_request(default_max_tokens: int, *, in_parts: bool = False) -> Request:
+    """The request in the event's fields. in_parts also reads messages_2, system_2 and so on."""
     trick_id, model = text("trick_id"), text("model")
     if not trick_id:
         raise Fail("trick_id is required")
     if not model:
         raise Fail("model is required")
+    read = joined if in_parts else field
     k = chosen_key(load(), field("key_id"), model)
-    body: dict[str, Any] = {"model": model, "messages": message_list(field("messages"))}
-    max_tokens = field("max_tokens", DEFAULT_MAX_TOKENS)
+    body: dict[str, Any] = {"model": model, "messages": message_list(read("messages"))}
+    max_tokens = field("max_tokens", default_max_tokens)
     if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1:
         raise Fail("max_tokens must be a positive integer")
     body["max_tokens"] = max_tokens
-    system = field("system", "")
+    system = read("system", "")
     if not isinstance(system, str):
         raise Fail("system must be a string")
     if system:
         body["system"] = system
+    return Request(trick_id, k["id"], body)
+
+
+def send(request: Request, deadline: float) -> dict[str, Any]:
+    """Send a request by `deadline` (time.monotonic), log the call, and return Claude's reply.
+    An unknown model, or a list over a week old, fetches the key's model list again."""
+    trick_id, _, body = request
+    model = body["model"]
+    k = find(load(), request.key_id)
+    if not k:
+        raise Fail("Unknown key")
     refreshed = models_stale(k)
     if refreshed:
         try_refresh(k["id"], REFRESH_TIMEOUT)
@@ -567,6 +610,15 @@ def messages() -> Result:
     }
 
 
+@trick.handler("messages")
+def messages() -> Result:
+    """Call Claude for another trick with one of the stored keys, inside the 30 s handler limit.
+    Any model id goes through, so a new model works before the stored lists know it."""
+    no_guests()
+    deadline = time.monotonic() + MESSAGES_BUDGET
+    return send(read_request(DEFAULT_MAX_TOKENS), deadline)
+
+
 @trick.handler("list_models")
 def list_models() -> Result:
     """Every model the keys that last tested fine can call, newest first as Anthropic lists them,
@@ -583,8 +635,89 @@ def list_models() -> Result:
     return {"models": list(models.values()), "fetched_at": min(fetched) if fetched else None}
 
 
+# Background calls -------------------------------------------------------------
+
+
+@trick.handler("message_started")
+def message_started() -> Result:
+    """Like messages, for a call that needs longer than a handler may run: a worker process makes
+    it, and message_result reads the outcome. Also takes effort, and long text in parts."""
+    no_guests()
+    request = read_request(JOB_MAX_TOKENS, in_parts=True)
+    effort = field("effort")
+    if effort is not None:
+        if effort not in EFFORTS:
+            raise Fail("effort must be one of: " + ", ".join(EFFORTS))
+        request.body["output_config"] = {"effort": effort}
+    job_id = uuid.uuid4().hex
+    now = int(time.time())
+    with trick.db() as conn:
+        conn.execute("DELETE FROM jobs WHERE started_at < ?", (now - DAY,))
+        conn.execute(
+            "INSERT INTO jobs (id, started_at, status, request) VALUES (?, ?, 'running', ?)",
+            (job_id, now, json.dumps(request)),
+        )
+    start_worker(job_id)
+    return {"job_id": job_id}
+
+
+def start_worker(job_id: str) -> None:
+    """Run the job in a process of its own, which outlives this handler. It must not hold the
+    handler's stdout or stderr: Pana reads them to the end."""
+    env = {k: v for k, v in trick.env.items() if not k.startswith("TRICK_PAYLOAD_")}
+    subprocess.Popen(  # noqa: S603
+        [sys.executable, str(Path(__file__).resolve()), WORKER_FLAG, job_id],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def run_job(job_id: str) -> None:
+    """The worker: make the job's call and store the outcome in place of the prompt."""
+    with trick.db() as conn:
+        row = conn.execute(
+            "SELECT request FROM jobs WHERE id = ? AND status = 'running'", (job_id,)
+        ).fetchone()
+    if not row:
+        return
+    try:
+        request = Request(*json.loads(row["request"]))
+        status, result = "done", send(request, time.monotonic() + JOB_BUDGET)
+    except Fail as e:
+        status, result = "error", {"error": e.message}
+    except Exception as e:  # the caller is waiting: any failure must reach it
+        status, result = "error", {"error": f"The call failed: {type(e).__name__}"}
+    with trick.db() as conn:
+        conn.execute(
+            "UPDATE jobs SET status = ?, result = ?, request = '' WHERE id = ?",
+            (status, json.dumps(result), job_id),
+        )
+
+
+@trick.handler("message_result")
+def message_result() -> Result:
+    no_guests()
+    with trick.db() as conn:
+        row = conn.execute(
+            "SELECT started_at, status, result FROM jobs WHERE id = ?", (trick.param("job_id"),)
+        ).fetchone()
+    if not row:
+        raise Fail("Unknown job")
+    if row["status"] != "running":
+        return {"status": row["status"], **json.loads(row["result"])}
+    if int(time.time()) - row["started_at"] > JOB_BUDGET + JOB_GRACE:  # its worker died
+        return {"status": "error", "error": "The call was interrupted. Try again."}
+    return {"status": "running"}
+
+
 # pana:handlers (npm run trick:add inserts new handlers above this line)
 
 
 if __name__ == "__main__":
-    trick.run()
+    if sys.argv[1:2] == [WORKER_FLAG]:
+        run_job(sys.argv[2])
+    else:
+        trick.run()

@@ -7,4 +7,4 @@ Tricks such as TuGestion and Grill Me need a Claude reply in their own backend c
 - **Per-trick grants (the Access tab)**: we had them and removed them in PR #2. They were keyed on the self-declared trick id, so they protected nothing.
 - **Agent only**: the one route Pana supports, but a trick's backend cannot get a reply through it.
 - **Running the connector's handler script directly**: what TuGestion and Grill Me did. It skips the server's manifest checks and breaks whenever a handler is renamed.
-- **Async jobs**: needed only for calls over the fixed 30 s handler limit. Deferred until real calls hit it.
+- **Async jobs**: needed only for calls over the fixed 30 s handler limit. Deferred at first; added as `message_started` and `message_result` when TuGestion's ticket Evaluate needed minutes at high effort. `messages` stays for short calls.

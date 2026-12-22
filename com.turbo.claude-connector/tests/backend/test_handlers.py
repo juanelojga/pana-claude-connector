@@ -7,6 +7,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -24,7 +25,7 @@ class Handlers(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.data = Path(tmp.name) / "data"  # install.sh creates it
-        fake = FakeAnthropic()
+        self.fake = fake = FakeAnthropic()
         self.addCleanup(fake.close)
         self.env = {**os.environ, "TRICK_APP_SUPPORT": str(self.data), "CC_API_BASE": fake.base}
         for _ in range(2):  # install.sh must be safe to run again
@@ -129,6 +130,56 @@ class Handlers(unittest.TestCase):
         self.assertEqual(
             [(m["id"], m["key_ids"]) for m in reply["models"]],
             [("claude-opus-4-6", [key_id]), ("claude-haiku-4-5", [key_id])],
+        )
+
+    def wait_for(self, job_id: str) -> dict[str, Any]:
+        for _ in range(100):
+            reply = self.run_handler("QUERY", "message_result", job_id=job_id)
+            if reply.get("status") != "running":
+                return reply
+            time.sleep(0.1)
+        raise AssertionError("the job never ended")
+
+    def test_message_started_replies(self) -> None:
+        self.add_key()
+        self.fake.handler.delay = 1.5
+        began = time.monotonic()
+        reply = self.run_handler(
+            "EVENT",
+            "message_started",
+            trick_id="com.you.app",
+            model="claude-haiku-4-5",
+            messages="a" * 100_000,
+            messages_2="ñ" * 15_000,  # each field stays under Linux's 128 KB per variable
+            system="Be ",
+            system_2="brief",
+            effort="high",
+        )
+        self.assertEqual(set(reply), {"ok", "job_id"}, reply)
+        self.assertLess(time.monotonic() - began, 1.5)  # it didn't wait for Claude
+        self.assertEqual(
+            self.run_handler("QUERY", "message_result", job_id=reply["job_id"]),
+            {"ok": True, "status": "running"},
+        )
+        done = self.wait_for(reply["job_id"])
+        self.assertEqual((done["status"], done["stop_reason"]), ("done", "end_turn"))
+        self.assertEqual(done["text"], "Echo: " + "a" * 100_000 + "ñ" * 15_000)
+        (sent,) = self.fake.requests
+        self.assertEqual(sent["system"], "Be brief")
+        self.assertEqual(sent["output_config"], {"effort": "high"})
+        stats = self.run_handler("QUERY", "usage_stats", tz_offset="0")
+        self.assertEqual(stats["calls"][0]["calls"], 1)
+
+    def test_message_result_replies(self) -> None:
+        missing = self.run_handler("QUERY", "message_result", job_id="nope")
+        self.assertEqual(missing, {"ok": False, "error": "Unknown job"})
+        self.add_key()
+        reply = self.run_handler(
+            "EVENT", "message_started", trick_id="com.you.app", model="claude-gone", messages="hi"
+        )
+        self.assertEqual(
+            self.wait_for(reply["job_id"]),
+            {"ok": True, "status": "error", "error": "model: claude-gone (HTTP 404)"},
         )
 
     # pana:tests (npm run trick:add inserts handler tests above this line)
